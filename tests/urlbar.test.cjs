@@ -6,12 +6,14 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "../JS/replace-new-tab.uc.js"), "utf8");
 
-test("remote installers download one archive and release archives include every installer input", () => {
+test("remote installers use the latest release or main and release archives include every installer input", () => {
     const read = file => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
     const archive = "https://codeload.github.com/constantinemagnus/firefox-floating-urlbar";
     assert.ok(read("install-remote.sh").includes(`${archive}/tar.gz/refs/heads/main`));
     assert.ok(read("install-remote.ps1").includes(`${archive}/zip/refs/heads/main`));
     for (const file of ["install-remote.sh", "install-remote.ps1"]) {
+        assert.ok(read(file).includes("https://github.com/constantinemagnus/firefox-floating-urlbar"), file);
+        assert.match(read(file), /\/releases\/latest"/, file);
         assert.doesNotMatch(read(file), /api\.github\.com/, file);
     }
     // Source archives skip demo media, which keeps the one-command download small.
@@ -167,8 +169,45 @@ test("floating-state selector agrees with the stylesheet and the mock", () => {
     }
 });
 
+test("centered-bar settings live on :root and reach only the floating bar", () => {
+    // Catches: changed defaults, a rule on #urlbar shadowing the user's :root override (or
+    // forming a cycle with it), a width that can overflow the window, and a custom radius
+    // leaking into the resting field or the sidebar placeholder that stands in for it.
+    const css = fs.readFileSync(path.join(__dirname, "../CSS/firefox-floating-urlbar.uc.css"), "utf8")
+        .replace(/\/\*[^]*?\*\//g, "").replace(/\s+/g, " ").replace(/\( /g, "(").replace(/ \)/g, ")");
+    const rule = selector => {
+        const start = css.indexOf(`${selector} {`);
+        assert.notEqual(start, -1, selector);
+        return css.slice(start, css.indexOf("}", start));
+    };
+    const declarations = name => css.match(new RegExp(`${name}:`, "g"))?.length;
+    for (const [name, value] of [
+        ["--floatingurlbar-width", "clamp(360px, 44vw, 860px)"],
+        ["--floatingurlbar-top-offset", "20vh"],
+        ["--floatingurlbar-radius", "var(--urlbarview-border-radius, var(--toolbarbutton-border-radius))"]
+    ]) {
+        assert.ok(rule(":root").includes(` ${name}: ${value};`), name);
+        assert.equal(declarations(name), 1, `${name} is declared only on :root`);
+    }
+    const centered = rule("#urlbar[floatingurlbar-active]:is([focused], [popover-open], [floatingurlbar-hold])");
+    for (const declaration of [
+        "--floatingurlbar-center-width: min(var(--floatingurlbar-width), calc(100vw - 32px));",
+        "--floatingurlbar-top: var(--floatingurlbar-top-offset);",
+        "--floatingurlbar-current-width: var(--floatingurlbar-center-width);",
+        "--floatingurlbar-left: calc((100vw - var(--floatingurlbar-center-width)) / 2);",
+        "--urlbar-background-border-radius: var(--floatingurlbar-radius);",
+        "border-radius: var(--floatingurlbar-radius) !important;" // the input, which carries the open focus outline
+    ]) {
+        assert.ok(centered.includes(declaration), declaration);
+    }
+    assert.equal(css.match(/var\(--floatingurlbar-width\b/g).length, 1, "other layouts use the internal width");
+    assert.equal(declarations("--urlbar-background-border-radius"), 1);
+    assert.doesNotMatch(rule("> #floatingurlbar-sidebar-placeholder"), /--urlbar-background-border-radius|--floatingurlbar-radius/);
+});
+
 function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missingCommitAPI = false,
-    fallbackResult = Promise.resolve({}), configureUrlbar, prefs = {}, anchorSupport = true, compactControls = false,
+    fallbackResult = Promise.resolve({}), configureUrlbar, prefs = {}, defaults = {}, defaultBranch = true, appinfo = {}, popover = false,
+    console: scriptConsole = console, cssSupports = () => true, compactControls = false,
     bookmarksToolbar = false, separateSearchBar = null, revealStripHeight = "3px", nativeCaptions = false,
     missingCaptionBox = false, compactStep = "36px", compactInputHeight = "32px", platform = "Linux",
     revealGrace = "", raf = false, devicePixelRatio } = {}) {
@@ -246,6 +285,7 @@ function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missin
     const bar = elements.get("urlbar");
     const input = elements.get("urlbar-input");
     bar.appendChild(input);
+    if (popover) bar.setAttribute("popover", "manual");
     if (separateSearchBar) elements.set(separateSearchBar, new Element(separateSearchBar));
     input.value = input.defaultValue = "";
     input.placeholder = "Search or enter address";
@@ -255,7 +295,7 @@ function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missin
     document.createElementNS = () => new Element("");
     document.documentElement = new Element("main-window");
     const window = new Element("window");
-    window.CSS = { supports: () => anchorSupport };
+    window.CSS = { supports: cssSupports };
     const resizeCallbacks = [];
     const styleReads = [];
     // Without raf the script has no requestAnimationFrame and syncs immediately.
@@ -496,18 +536,29 @@ function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missin
     const timers = [];
     const preferenceObservers = new Map();
     vm.runInNewContext(source, {
-        document, window, gBrowser: browser, gURLBar, console,
+        document, window, gBrowser: browser, gURLBar, console: scriptConsole,
         Services: { prefs: {
-            getBoolPref: (name, fallback) => prefs[name] ?? fallback,
+            // Like Firefox, a value of another type yields the caller's fallback.
+            getBoolPref(name, fallback) {
+                const value = prefs[name] ?? defaults[name];
+                return typeof value === "boolean" ? value : fallback;
+            },
             getStringPref: (name, fallback) => prefs[name] ?? fallback,
-            prefHasUserValue: () => false,
+            prefHasUserValue: name => prefs[name] !== undefined,
+            getDefaultBranch: defaultBranch ? () => ({
+                prefHasDefaultValue: name => name in defaults,
+                setBoolPref(name, value) {
+                    if (typeof (prefs[name] ?? value) !== "boolean") throw new Error("NS_ERROR_UNEXPECTED");
+                    defaults[name] = value;
+                }
+            }) : undefined,
             addObserver(name, callback) {
                 const callbacks = preferenceObservers.get(name) || new Set();
                 callbacks.add(callback);
                 preferenceObservers.set(name, callbacks);
             },
             removeObserver: (name, callback) => preferenceObservers.get(name)?.delete(callback)
-        }, appinfo: { OS: platform } },
+        }, appinfo: { OS: platform, ...appinfo } },
         MutationObserver: class {
             constructor(callback) { this.callback = callback; this.targets = []; }
             observe(node, options) { this.targets.push({ node, options }); observers.add(this); }
@@ -525,7 +576,7 @@ function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missin
         Date: class extends Date { static now() { return now; } }
     });
     return {
-        bar, input, window, page, browser, gURLBar, parentController, loads, styleReads,
+        document, bar, input, window, page, browser, gURLBar, parentController, loads, styleReads,
         toolbox: elements.get("navigator-toolbox"),
         widget: id => elements.get(id),
         root: document.documentElement,
@@ -609,6 +660,108 @@ function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missin
         }
     };
 }
+
+const PREF_DEFAULTS = {
+    "uc.floatingurlbar.enabled": true,
+    "uc.floatingurlbar.float-on-click": false,
+    "uc.floatingurlbar.dim": true,
+    "uc.floatingurlbar.glass": false,
+    "uc.floatingurlbar.compact": false,
+    "uc.floatingurlbar.compact.hover-reveal": true,
+    "uc.floatingurlbar.compact.pins.manual": false,
+    "uc.floatingurlbar.debug": false
+};
+
+test("startup registers every preference default without touching existing values", () => {
+    // Catches: a preference missing from about:config or registered with the wrong default, and
+    // defaults written as user values (the mock has no user-branch setter, so that throws).
+    const compact = "uc.floatingurlbar.compact";
+    const defaults = {};
+    const prefs = { [compact]: true };
+    const s = setup({ prefs, defaults, compactControls: true });
+    assert.deepEqual(defaults, PREF_DEFAULTS);
+    assert.deepEqual(prefs, { [compact]: true });
+    assert.equal(s.toolbox.hasAttribute("floatingurlbar-compact-ready"), true);
+    // Reset removes the user value and leaves the registered default in effect.
+    s.setPref(compact, undefined);
+    assert.equal(s.toolbox.hasAttribute("floatingurlbar-compact-ready"), false);
+
+    // Catches: replacing a default an administrator set through a policy or AutoConfig.
+    const managed = { [compact]: true };
+    setup({ defaults: managed });
+    assert.deepEqual(managed, { ...PREF_DEFAULTS, [compact]: true });
+
+    // Catches: one rejected default (user value of another type) aborting startup or the rest.
+    for (const name of Object.keys(PREF_DEFAULTS)) {
+        const registered = {};
+        const mistyped = setup({ prefs: { [name]: "yes" }, defaults: registered });
+        const { [name]: _, ...others } = PREF_DEFAULTS;
+        assert.deepEqual(registered, others, name);
+        mistyped.ctrlT();
+        assert.equal(mistyped.where({}), "tab", name);
+    }
+
+    // Catches: requiring an optional API just to list preferences.
+    const s2 = setup({ defaultBranch: false });
+    s2.ctrlT();
+    assert.equal(s2.active(), true);
+});
+
+test("unsupported Firefox versions and URL-bar structures are left completely native", () => {
+    // Catches: taking over Ctrl+T where the stylesheet cannot float the bar, any side effect
+    // before that decision, and console noise for users who did not enable debugging.
+    const functions = object => Object.entries(object || {}).filter(([, value]) => typeof value === "function");
+    const start = (options, debug) => {
+        const messages = [];
+        const record = level => (...args) => messages.push([level, args.join(" ")]);
+        const defaults = {};
+        let native;
+        const s = setup({
+            compactControls: true, defaults, ...options,
+            // The leftover pref makes legacy cleanup throw here if it runs before the bailout.
+            prefs: { "uc.floatingurlbar.compact": true, "uc.floatingurlbar.debug": debug, ...options.prefs },
+            console: { log: record("log"), warn: record("warn"), error: record("error") },
+            configureUrlbar(bar) {
+                native = [bar, bar.controller, bar.controller.parentController].map(object => [object, functions(object)]);
+            }
+        });
+        return { s, messages, defaults, native };
+    };
+    const legacyPref = { "uc.zennewtab.saved-openintab": "true" };
+    for (const [name, options] of [
+        ["Firefox 156", { appinfo: { version: "156.0", platformVersion: "156.0" } }],
+        ["ESR 140", { appinfo: { version: "140.0esr", platformVersion: "140.0" } }],
+        ["version only", { appinfo: { version: "128.5.0esr" } }],
+        ["fork on an older Gecko", { appinfo: { version: "200.1", platformVersion: "140.0" } }],
+        ["popover on #urlbar", { popover: true }],
+        ["no anchor positioning", { cssSupports: query => !query.startsWith("anchor-name") }]
+    ]) {
+        for (const debug of [false, true]) {
+            const { s, messages, defaults, native } = start({ ...options, prefs: legacyPref }, debug);
+            assert.equal(s.widget("floatingUrlbarReplaceNewTab"), undefined, name);
+            assert.equal(s.widget("floatingUrlbarReplaceNewTabKey"), undefined, name);
+            assert.equal(s.nativeShortcutEnabled(), true, name);
+            for (const node of [s.window, s.document, s.input, s.bar, s.toolbox, s.browser.tabContainer]) {
+                assert.equal(node.listeners.size, 0, `${name}: listener on ${node.id}`);
+            }
+            assert.equal(s.observers.size + s.resizeCallbacks.length + s.preferenceObservers.size, 0, name);
+            assert.equal(s.toolbox.attrs.size, 0, name);
+            assert.deepEqual(defaults, {}, name);
+            for (const [object, methods] of native) assert.deepEqual(functions(object), methods, name);
+            assert.deepEqual(messages.map(([level]) => level), debug ? ["log"] : [], name);
+        }
+    }
+    for (const appinfo of [
+        { version: "157.0", platformVersion: "157.0" },
+        { version: "157.0a1" },
+        { version: "1.21b", platformVersion: "157.0.2" }, // a fork with its own version scheme
+        { version: "", platformVersion: "" }
+    ]) {
+        const { s } = start({ appinfo }, false);
+        s.ctrlT();
+        assert.equal(s.where({}), "tab", JSON.stringify(appinfo));
+    }
+});
 
 test("master switch starts with native shortcuts and disables compact interactions", () => {
     const prefs = { "uc.floatingurlbar.enabled": false, "uc.floatingurlbar.compact": true };
@@ -2477,7 +2630,7 @@ test("obsolete autohide preference cannot enable toolbar hiding or focus hooks",
 });
 
 test("compact layout stays unavailable without CSS support or required Firefox APIs", () => {
-    for (const options of [{ anchorSupport: false }, { missingCommitAPI: true }]) {
+    for (const options of [{ cssSupports: query => !query.startsWith("position-visibility") }, { missingCommitAPI: true }]) {
         const s = setup({ ...options, compactControls: true, prefs: { "uc.floatingurlbar.compact": true } });
         assert.equal(s.toolbox.hasAttribute("floatingurlbar-compact-ready"), false);
         s.key("F10");

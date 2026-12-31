@@ -1,0 +1,67 @@
+name: Bug report
+description: Report a bug or unexpected behavior with Firefox Floating URL Bar
+labels: ["bug"]
+body:
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: Include OS version (and Linux distro / desktop / Wayland or X11 if applicable).
+      placeholder: e.g., Arch Linux (Wayland), macOS 15.4, Windows 11 24H2
+    validations:
+      required: true
+
+  - type: input
+    id: firefox_version
+    attributes:
+      label: Firefox version
+      description: From Help → About Firefox or about:support. (Firefox 157+ is required; ESR < 157 is unsupported.)
+      placeholder: e.g., 162.0.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_type
+    attributes:
+      label: Firefox install type
+      options:
+        - Native (official installer / distro package / .app)
+        - Flatpak
+        - Snap
+        - Microsoft Store (WindowsApps)
+        - Other / Firefox fork (specify in details below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: compact_mode
+    attributes:
+      label: Compact mode (uc.floatingurlbar.compact)
+      options:
+        - Off (default)
+        - On
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Describe what you did, what you expected, and what happened instead. Mention any other non-default uc.floatingurlbar.* prefs or userChrome.css overrides.
+      placeholder: |
+        1. Press Ctrl+T
+        2. ...
+
+        Expected:
+        Actual:
+    validations:
+      required: true
+
+  - type: textarea
+    id: debug_log
+    attributes:
+      label: Browser Console output (uc.floatingurlbar.debug)
+      description: Set uc.floatingurlbar.debug = true in about:config, restart Firefox, reproduce the issue, and paste relevant [Replace New Tab] messages from the Browser Console (Ctrl+Shift+J / Cmd+Shift+J).
+      render: text
+    validations:
+      required: false

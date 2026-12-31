@@ -92,9 +92,51 @@
         return;
     }
 
+    // The stylesheet needs CSS anchor positioning and the Firefox 157+ URL bar,
+    // whose results view is the popover instead of #urlbar. Without them Ctrl+T
+    // would work but never float, so leave older versions and ESR untouched.
+    // platformVersion is the Gecko version, which forks keep; an unknown version
+    // is not rejected.
+    const MIN_GECKO_VERSION = 157;
+    const geckoVersion = Number.parseInt(
+        Services.appinfo?.platformVersion || Services.appinfo?.version || "", 10);
+    if (geckoVersion < MIN_GECKO_VERSION || !window.CSS?.supports("anchor-name: --a") ||
+        urlbar.hasAttribute("popover")) {
+        log(`Firefox ${MIN_GECKO_VERSION}+ is required; leaving Firefox's new tab alone.`);
+        return;
+    }
+
     // Don't install twice.
     if (document.getElementById(commandId) || document.getElementById(keyId)) {
         return;
+    }
+
+    // ---------------------------------------------------------------
+    // List the preferences in about:config, with working Reset buttons
+    // ---------------------------------------------------------------
+
+    if (typeof Services.prefs.getDefaultBranch === "function") {
+        const defaultBranch = Services.prefs.getDefaultBranch("");
+        for (const [name, value] of [
+            [PREF_ENABLED, true],
+            [PREF_FLOAT_ON_CLICK, false],
+            ["uc.floatingurlbar.dim", true],
+            ["uc.floatingurlbar.glass", false],
+            [PREF_COMPACT, false],
+            [PREF_COMPACT_HOVER_REVEAL, true],
+            ["uc.floatingurlbar.compact.pins.manual", false],
+            [PREF_DEBUG, false]
+        ]) {
+            try {
+                // Keep a default already set by an enterprise policy or AutoConfig.
+                if (!defaultBranch.prefHasDefaultValue?.(name)) {
+                    defaultBranch.setBoolPref(name, value);
+                }
+            } catch (e) {
+                // Firefox rejects a default whose type differs from the user's value.
+                log("could not register the default for", name, e);
+            }
+        }
     }
 
     // ---------------------------------------------------------------

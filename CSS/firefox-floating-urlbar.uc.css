@@ -40,6 +40,10 @@
         :root {
             /* 0 disables dimming; 1 is opaque black. */
             --floatingurlbar-dim-opacity: 0.35;
+            /* Centered bar. The width never exceeds the window minus 32px. */
+            --floatingurlbar-width: clamp(360px, 44vw, 860px);
+            --floatingurlbar-top-offset: 20vh;
+            --floatingurlbar-radius: var(--urlbarview-border-radius, var(--toolbarbutton-border-radius));
             --floatingurlbar-compact-step: 36px;
             --floatingurlbar-compact-button-size: 32px;
             --floatingurlbar-compact-input-height: 32px;
@@ -67,7 +71,8 @@
                 (anchor-size(height) - var(--floatingurlbar-height)) / 2
             );
             --floatingurlbar-left: anchor(left);
-            --floatingurlbar-width: 100cqi;
+            /* Not --floatingurlbar-width: that is the :root setting for the centered bar. */
+            --floatingurlbar-current-width: 100cqi;
             /* Use the painted input height for concentric popup corners. */
             --urlbar-background-border-top-radius-open: calc(
                 min(var(--urlbar-background-border-radius), var(--floatingurlbar-height) / 2) +
@@ -91,7 +96,7 @@
 
             top: var(--floatingurlbar-top) !important;
             left: var(--floatingurlbar-left) !important;
-            width: var(--floatingurlbar-width) !important;
+            width: var(--floatingurlbar-current-width) !important;
             height: var(--floatingurlbar-height) !important;
 
             margin: 0 !important;
@@ -113,28 +118,31 @@
          * closes the results view, which would otherwise drop the bar back to the
          * toolbar while the menu stays where it opened.
          *
-         * Width is 44vw, but never narrower than 360px or wider than 860px, and
-         * never wider than the window minus 32px, so small windows still fit.
+         * Width, top offset and corner radius come from the :root settings. The
+         * width is capped at the window minus 32px, so small windows still fit.
          * The left edge is computed from that width so the bar stays centred.
          */
 
         #urlbar[floatingurlbar-active]:is([focused], [popover-open], [floatingurlbar-hold]) {
             --floatingurlbar-center-width: min(
-                clamp(360px, 44vw, 860px),
+                var(--floatingurlbar-width),
                 calc(100vw - 32px)
             );
 
             --floatingurlbar-height: 50px;
-            --floatingurlbar-top: 20vh;
-            --floatingurlbar-width: var(--floatingurlbar-center-width);
+            --floatingurlbar-top: var(--floatingurlbar-top-offset);
+            --floatingurlbar-current-width: var(--floatingurlbar-center-width);
             --floatingurlbar-left: calc(
                 (100vw - var(--floatingurlbar-center-width)) / 2
             );
+            --urlbar-background-border-radius: var(--floatingurlbar-radius);
 
             /* Enlarged centered input. */
             > .urlbar-input-container {
                 height: var(--floatingurlbar-height) !important;
                 padding-inline: 15px !important;
+                /* Firefox draws the open view's focus outline on this box. */
+                border-radius: var(--floatingurlbar-radius) !important;
             }
         }
 
@@ -167,7 +175,7 @@
             ) !important;
 
             width: calc(
-                var(--floatingurlbar-width) +
+                var(--floatingurlbar-current-width) +
                 2 * var(--urlbar-background-overhang-open, 8px)
             ) !important;
 
@@ -489,7 +497,8 @@
                         margin: 0;
                         padding-inline: 12px;
                         border: var(--urlbar-background-border);
-                        border-radius: var(--urlbar-background-border-radius);
+                        /* Match the resting field, not --floatingurlbar-radius inherited from #urlbar. */
+                        border-radius: var(--urlbarview-border-radius, var(--toolbarbutton-border-radius));
                         background: var(--urlbar-background-color, Field);
                         color: color-mix(in srgb, var(--toolbar-field-text-color, FieldText) 70%, transparent);
                         font: inherit;
@@ -508,7 +517,7 @@
                      * this block override it, some at equal specificity; keep them below it. */
                     #urlbar:not([floatingurlbar-active]:is([focused], [popover-open], [floatingurlbar-hold])) {
                         --floatingurlbar-height: var(--floatingurlbar-compact-input-height);
-                        --floatingurlbar-width: calc(anchor-size(width) - 16px);
+                        --floatingurlbar-current-width: calc(anchor-size(width) - 16px);
                         --floatingurlbar-left: calc(anchor(left) + 8px);
 
                         > :is(.urlbar-input-container, .urlbar-background, #urlbar-background) {
@@ -533,7 +542,7 @@
                     /* Automatic focus keeps the idle width. Deliberate field clicks
                      * and open suggestions expand it beside the sidebar. */
                     #urlbar:not([floatingurlbar-active]):is([floatingurlbar-sidebar-editing]:is([focused], [floatingurlbar-controls-open]), [popover-open]) {
-                        --floatingurlbar-width: min(575px, calc(100vw - 16px));
+                        --floatingurlbar-current-width: min(575px, calc(100vw - 16px));
                         --floatingurlbar-left: max(8px, min(calc(anchor(left) + 8px), calc(100vw - 583px)));
                     }
                     /* Reclaim right-side address space while idle. Popup

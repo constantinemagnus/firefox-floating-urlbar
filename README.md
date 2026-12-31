@@ -42,14 +42,20 @@ The installer copies the script and stylesheet into your chosen Firefox profile.
 
 Run installers as your normal user. `sudo` or UAC is requested only when protected Firefox installation files need to be written.
 
-One-command installs download the latest `main` archive over HTTPS and trust this repository and GitHub. To review before running, use a local Git checkout or a tagged archive from [GitHub Releases](https://github.com/constantinemagnus/firefox-floating-urlbar/releases) (verified against `SHA256SUMS`).
+One-command installs resolve the latest tagged release from [GitHub Releases](https://github.com/constantinemagnus/firefox-floating-urlbar/releases) over HTTPS and verify it against `SHA256SUMS` (when present) before running. Pass `--main` (Linux/macOS) or `-Main` (Windows) to install the unreleased `main` branch instead. To review files before running, use a local Git checkout or download a release archive manually.
 
 ### Linux / macOS
 
-One-command install:
+One-command install (latest release):
 
 ```bash
 installer=$(curl -fsSL https://raw.githubusercontent.com/constantinemagnus/firefox-floating-urlbar/main/install-remote.sh) && bash -c "$installer"
+```
+
+To install the unreleased `main` branch instead, pass `--main`:
+
+```bash
+installer=$(curl -fsSL https://raw.githubusercontent.com/constantinemagnus/firefox-floating-urlbar/main/install-remote.sh) && bash -c "$installer" -- --main
 ```
 
 Or install from a local clone or extracted release archive:
@@ -72,10 +78,16 @@ Arch Linux users who prefer package-managed startup files can build the [local `
 
 ### Windows
 
-One-command install:
+One-command install (latest release):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm -ErrorAction Stop https://raw.githubusercontent.com/constantinemagnus/firefox-floating-urlbar/main/install-remote.ps1)))"
+```
+
+To install the unreleased `main` branch instead, pass `-Main`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm -ErrorAction Stop https://raw.githubusercontent.com/constantinemagnus/firefox-floating-urlbar/main/install-remote.ps1))) -Main"
 ```
 
 Or run locally from a checkout or extracted release ZIP:
@@ -155,7 +167,7 @@ Cleanup removes only files created by this project and stops if other scripts or
 
 ## Configuration
 
-Create any of these as **Boolean** preferences in `about:config`:
+Open `about:config` and search for `uc.floatingurlbar`. All preferences below are pre-registered with their defaults on startup (Firefox 157+), so you can toggle them directly and use Firefox's **Reset** button without losing existing settings:
 
 | Preference | Default | Effect |
 | --- | --- | --- |
@@ -170,13 +182,23 @@ Create any of these as **Boolean** preferences in `about:config`:
 
 ### Appearance tweaks
 
-You can override the dimming opacity in your profile's `chrome/userChrome.css`:
+You can override the centered bar's layout and dimming in your profile's `chrome/userChrome.css`:
 
 ```css
 :root {
     --floatingurlbar-dim-opacity: 0.35 !important;
+    --floatingurlbar-width: clamp(360px, 44vw, 860px) !important;
+    --floatingurlbar-top-offset: 20vh !important;
+    --floatingurlbar-radius: var(--urlbarview-border-radius, var(--toolbarbutton-border-radius)) !important;
 }
 ```
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `--floatingurlbar-dim-opacity` | `0.35` | Backdrop dim opacity (`0` disables dimming, `1` is opaque black) |
+| `--floatingurlbar-width` | `clamp(360px, 44vw, 860px)` | Centered URL bar width (always capped at `calc(100vw - 32px)` on narrow windows) |
+| `--floatingurlbar-top-offset` | `20vh` | Distance from the top of the window (very small values may overlap browser notification bars) |
+| `--floatingurlbar-radius` | Firefox's native URL-bar radius | Corner radius for the centered URL bar (does not change the resting toolbar or compact sidebar field) |
 
 For `userChrome.css` to load, enable `toolkit.legacyUserProfileCustomizations.stylesheets` in `about:config`, then clear the startup cache and restart Firefox.
 

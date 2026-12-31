@@ -366,44 +366,111 @@ Export-ModuleMember -Function Invoke-RestMethod
         }
     }
 
-    $env:FIREFOX_FLOATING_URLBAR_URL = $null
+    # Catches: -Main reaching install.ps1, or taking precedence over the override.
+    $remoteArchive = Join-Path $temp 'remote.zip'
     $remoteExit = 0
-    $global:floatingUrlbarRemoteDownloads = @()
-    $global:floatingUrlbarRemoteMode = 'archive'
-    $global:floatingUrlbarRemoteArchive = Join-Path $temp 'remote.zip'
-    function Invoke-WebRequest([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec) {
-        Assert-That ($TimeoutSec -eq 180) 'remote request timeout missing'
-        $global:floatingUrlbarRemoteDownloads += $Uri
-        if ($global:floatingUrlbarRemoteMode -eq 'download-error') { throw 'fixture download failure' }
-        if ($global:floatingUrlbarRemoteMode -eq 'corrupt-archive') { Set-Content -LiteralPath $OutFile -Value 'not an archive'; return }
-        Copy-Item -LiteralPath $global:floatingUrlbarRemoteArchive -Destination $OutFile
-    }
-    foreach ($mode in @('archive', 'download-error', 'corrupt-archive')) {
-        $global:floatingUrlbarRemoteMode = $mode
-        $global:floatingUrlbarRemoteDownloads = @()
-        Remove-Item -LiteralPath $remoteTrace -ErrorAction SilentlyContinue
-        $before = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'floating-urlbar-remote-*' | ForEach-Object Name)
-        if ($mode -eq 'archive') {
-            & "$repo/install-remote.ps1" -Uninstall -RemoveSharedAutoconfig -ProfilePath 'temporary profile with spaces'
-            $trace = Get-Content -LiteralPath $remoteTrace -Raw | ConvertFrom-Json
-            Assert-That ($trace.Cleanup -and $trace.Uninstall -and $trace.ProfilePath -eq 'temporary profile with spaces') 'default launcher lost cleanup arguments'
-            Assert-That (($global:floatingUrlbarRemoteDownloads -join ',') -eq 'https://codeload.github.com/constantinemagnus/firefox-floating-urlbar/zip/refs/heads/main') 'default launcher downloaded unexpected URLs'
-        } else {
-            Assert-Rejected { & "$repo/install-remote.ps1" } "accepted $mode"
-            Assert-That (-not (Test-Path -LiteralPath $remoteTrace)) "executed installer after $mode"
+    & "$repo/install-remote.ps1" -Main -Uninstall -ProfilePath 'temporary profile with spaces'
+    $trace = Get-Content -LiteralPath $remoteTrace -Raw | ConvertFrom-Json
+    Assert-That ($trace.Uninstall -and $trace.ProfilePath -eq 'temporary profile with spaces') 'override did not win over -Main'
+
+    $env:FIREFOX_FLOATING_URLBAR_URL = $null
+    $releases = 'https://github.com/constantinemagnus/firefox-floating-urlbar/releases'
+    $releaseUrls = "$releases/latest,$releases/download/v9.8.7/firefox-floating-urlbar.zip,$releases/download/v9.8.7/SHA256SUMS"
+    $mainUrl = 'https://codeload.github.com/constantinemagnus/firefox-floating-urlbar/zip/refs/heads/main'
+    # Carries a response the way WebException and HttpResponseException do.
+    class FixtureHttpException : Exception {
+        [object]$Response
+        FixtureHttpException([int]$Status) : base("fixture HTTP $Status") {
+            $this.Response = [pscustomobject]@{ StatusCode = [Net.HttpStatusCode]$Status }
         }
-        $after = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'floating-urlbar-remote-*' | ForEach-Object Name)
-        Assert-That (($before -join ',') -eq ($after -join ',')) "$mode remote launcher left temporary files"
+    }
+    function Set-RemoteRelease([string]$Archive) {
+        $global:floatingUrlbarRemote = @{
+            Archive = $Archive; Latest = "$releases/tag/v9.8.7"; Shell = 'PS7'; Fail = @{}; Downloads = @()
+            Sums = @("$((Get-FileHash -LiteralPath $Archive).Hash.ToLowerInvariant())  firefox-floating-urlbar.zip",
+                "$('1' * 64)  firefox-floating-urlbar.tar.gz", "$('2' * 64)  firefox-floating-urlbar-manual.zip")
+        }
+    }
+    function Invoke-WebRequest([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec, [string]$Method = 'Get') {
+        $remote = $global:floatingUrlbarRemote
+        Assert-That ($TimeoutSec -eq 180) 'remote request timeout missing'
+        $remote.Downloads += $Uri
+        $failure = $remote.Fail[($Uri -split '/')[-1]]
+        if ($failure -eq 'network') { throw 'fixture network failure' }
+        if ($failure) { throw [FixtureHttpException]::new($failure) }
+        if ($Uri -eq "$releases/latest") {
+            Assert-That ($Method -eq 'Head') 'latest release page downloaded'
+            $base = if ($remote.Shell -eq 'PS5') { [pscustomobject]@{ ResponseUri = [uri]$remote.Latest } }
+                    else { [pscustomobject]@{ RequestMessage = [pscustomobject]@{ RequestUri = [uri]$remote.Latest } } }
+            return [pscustomobject]@{ BaseResponse = $base }
+        }
+        if ($Uri -like '*/SHA256SUMS') { Set-Content -LiteralPath $OutFile -Value $remote.Sums }
+        else { Copy-Item -LiteralPath $remote.Archive -Destination $OutFile }
+    }
+    function Get-RemoteTemporary { return @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'floating-urlbar-remote-*' | ForEach-Object Name) -join ',' }
+    $before = Get-RemoteTemporary
+    $fixtureArchive = Join-Path $temp 'remote.zip'
+
+    # Catches: installing something other than one tagged release, rejecting a valid
+    # checksum, blocking releases without one, reading the redirect in only one
+    # PowerShell edition, or -Main losing arguments on either side of it.
+    foreach ($case in @(
+        @{ Name = 'default release'; Urls = $releaseUrls; Run = { & "$repo/install-remote.ps1" -Uninstall -RemoveSharedAutoconfig -ProfilePath 'temporary profile with spaces' } },
+        @{ Name = 'Windows PowerShell 5.1 redirect'; Urls = $releaseUrls; Set = { $global:floatingUrlbarRemote.Shell = 'PS5' }; Run = { & "$repo/install-remote.ps1" -Uninstall -RemoveSharedAutoconfig -ProfilePath 'temporary profile with spaces' } },
+        @{ Name = 'decorated redirect'; Urls = $releaseUrls; Set = { $global:floatingUrlbarRemote.Latest += '/?from=latest#notes' }; Run = { & "$repo/install-remote.ps1" -Uninstall -RemoveSharedAutoconfig -ProfilePath 'temporary profile with spaces' } },
+        @{ Name = 'release without SHA256SUMS'; Urls = $releaseUrls; Warns = $true; Set = { $global:floatingUrlbarRemote.Fail['SHA256SUMS'] = 404 }; Run = { & "$repo/install-remote.ps1" -Uninstall -RemoveSharedAutoconfig -ProfilePath 'temporary profile with spaces' } },
+        @{ Name = '-Main first'; Urls = $mainUrl; Run = { & "$repo/install-remote.ps1" -Main -Uninstall -RemoveSharedAutoconfig -ProfilePath 'temporary profile with spaces' } },
+        @{ Name = '-Main in the middle'; Urls = $mainUrl; Run = { & "$repo/install-remote.ps1" -Uninstall -Main -RemoveSharedAutoconfig -ProfilePath 'temporary profile with spaces' } },
+        @{ Name = '-Main last'; Urls = $mainUrl; Run = { & "$repo/install-remote.ps1" -Uninstall -RemoveSharedAutoconfig -ProfilePath 'temporary profile with spaces' -Main } }
+    )) {
+        Set-RemoteRelease $fixtureArchive
+        if ($case.ContainsKey('Set')) { & $case.Set }
+        Remove-Item -LiteralPath $remoteTrace -ErrorAction SilentlyContinue
+        $output = @(& $case.Run 3>&1 | ForEach-Object { "$_" })
+        $trace = Get-Content -LiteralPath $remoteTrace -Raw | ConvertFrom-Json
+        Assert-That ($trace.Cleanup -and $trace.Uninstall -and $trace.ProfilePath -eq 'temporary profile with spaces') "$($case.Name) lost arguments"
+        Assert-That (($global:floatingUrlbarRemote.Downloads -join ',') -eq $case.Urls) "$($case.Name) downloaded unexpected URLs"
+        Assert-That ((($output -join "`n") -like '*has no SHA256SUMS*') -eq $case.ContainsKey('Warns')) "$($case.Name) gave the wrong checksum warning"
+        Assert-That ((Get-RemoteTemporary) -eq $before) "$($case.Name) left temporary files"
+    }
+
+    # Catches: running an installer that was not found, not downloaded, or not verified.
+    $noRelease = '*Could not find the latest release*'
+    $corruptArchive = Join-Path $temp 'corrupt.zip'
+    Set-Content -LiteralPath $corruptArchive -Value 'not an archive'
+    foreach ($case in @(
+        @{ Name = 'unreachable latest release'; Message = '*network failure'; Set = { $global:floatingUrlbarRemote.Fail['latest'] = 'network' } },
+        @{ Name = 'repository without releases'; Message = $noRelease; Set = { $global:floatingUrlbarRemote.Latest = $releases } },
+        @{ Name = 'tag with a path'; Message = $noRelease; Set = { $global:floatingUrlbarRemote.Latest = "$releases/tag/v1/evil" } },
+        @{ Name = 'redirect to another host'; Message = $noRelease; Set = { $global:floatingUrlbarRemote.Latest = 'https://example.invalid/a/b/releases/tag/v9.8.7' } },
+        @{ Name = 'missing release archive'; Message = '*HTTP 404'; Set = { $global:floatingUrlbarRemote.Fail['firefox-floating-urlbar.zip'] = 404 } },
+        @{ Name = 'checksum mismatch'; Message = 'Checksum mismatch*'; Set = { $global:floatingUrlbarRemote.Sums[0] = "$('3' * 64)  firefox-floating-urlbar.zip" } },
+        @{ Name = 'missing checksum entry'; Message = '*no valid entry*'; Set = { $global:floatingUrlbarRemote.Sums = $global:floatingUrlbarRemote.Sums[1..2] } },
+        @{ Name = 'malformed checksum entry'; Message = '*no valid entry*'; Set = { $global:floatingUrlbarRemote.Sums = 'abc123  firefox-floating-urlbar.zip' } },
+        @{ Name = 'SHA256SUMS server error'; Message = '*HTTP 500'; Set = { $global:floatingUrlbarRemote.Fail['SHA256SUMS'] = 500 } },
+        @{ Name = 'SHA256SUMS network error'; Message = '*network failure'; Set = { $global:floatingUrlbarRemote.Fail['SHA256SUMS'] = 'network' } },
+        @{ Name = 'unreachable main archive'; Message = '*network failure'; Main = $true; Set = { $global:floatingUrlbarRemote.Fail['main'] = 'network' } },
+        @{ Name = 'corrupt main archive'; Message = '*'; Main = $true; Set = { $global:floatingUrlbarRemote.Archive = $corruptArchive } }
+    )) {
+        Set-RemoteRelease $fixtureArchive
+        & $case.Set
+        Remove-Item -LiteralPath $remoteTrace -ErrorAction SilentlyContinue
+        $failure = $null
+        $useMain = $case.ContainsKey('Main')
+        try { & "$repo/install-remote.ps1" -Main:$useMain | Out-Null } catch { $failure = $_.Exception.Message }
+        Assert-That ($null -ne $failure -and $failure -like $case.Message) "$($case.Name) gave the wrong result: $failure"
+        Assert-That (-not (Test-Path -LiteralPath $remoteTrace)) "executed installer after $($case.Name)"
+        Assert-That ((Get-RemoteTemporary) -eq $before) "$($case.Name) left temporary files"
     }
     # Execute the actual downloaded script against a temporary external loader.
-    $global:floatingUrlbarRemoteMode = 'archive'
     $realSource = Join-Path $temp 'remote-real-source/firefox-floating-urlbar-main'
     foreach ($file in @('install.ps1', 'fx-autoconfig.conf', 'JS/replace-new-tab.uc.js', 'CSS/firefox-floating-urlbar.uc.css')) {
         [IO.Directory]::CreateDirectory((Split-Path (Join-Path $realSource $file) -Parent)) | Out-Null
         Copy-Item -LiteralPath (Join-Path $repo $file) -Destination (Join-Path $realSource $file)
     }
-    $global:floatingUrlbarRemoteArchive = Join-Path $temp 'remote-real.zip'
-    Compress-Archive -LiteralPath $realSource -DestinationPath $global:floatingUrlbarRemoteArchive
+    $realArchive = Join-Path $temp 'remote-real.zip'
+    Compress-Archive -LiteralPath $realSource -DestinationPath $realArchive
+    Set-RemoteRelease $realArchive
     $realProfile = Join-Path $temp 'remote-real/profile with spaces'
     $realFirefox = Join-Path $temp 'remote-real/Firefox'
     [IO.Directory]::CreateDirectory("$realProfile/chrome/utils") | Out-Null
@@ -428,14 +495,13 @@ Export-ModuleMember -Function Invoke-RestMethod
         -not (Test-Path -LiteralPath "$realProfile/chrome/CSS/firefox-floating-urlbar.uc.css") -and
         -not (Test-Path -LiteralPath $state)) 'real remote uninstall left payloads or saved state'
     Assert-That ((Get-Content -LiteralPath "$realProfile/chrome/utils/boot.sys.mjs") -eq 'existing external loader') 'real remote uninstall changed external loader'
-    $after = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'floating-urlbar-remote-*' | ForEach-Object Name)
-    Assert-That (($before -join ',') -eq ($after -join ',')) 'real remote install/uninstall left temporary downloads'
+    Assert-That ((Get-RemoteTemporary) -eq $before) 'real remote install/uninstall left temporary downloads'
     Write-Host 'PowerShell regressions passed (offline fixtures and temporary installations; no Firefox GUI or UAC-prompt verification).'
 } finally {
     $env:APPDATA = $originalAppData
     $env:LOCALAPPDATA = $originalLocalAppData
     $env:FIREFOX_FLOATING_URLBAR_URL = $originalRemoteArchive
-    Remove-Variable -Scope Global -Name floatingUrlbarRemoteMode, floatingUrlbarRemoteDownloads, floatingUrlbarRemoteArchive -ErrorAction SilentlyContinue
+    Remove-Variable -Scope Global -Name floatingUrlbarRemote -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $temp -Recurse -Force
 }
 # Expected failing child processes must not become the suite's exit code.
