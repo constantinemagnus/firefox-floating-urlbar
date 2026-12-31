@@ -1,10 +1,26 @@
-# v1.7.0: Compact mode refinements, click-to-float, and installer updates
+# v1.8.0: Customizable bar geometry, release-pinned installers, and faster startup
 
-- **Click-to-float (`uc.floatingurlbar.float-on-click`):** New boolean preference (default `false`) that floats the URL bar centered when clicking the address field, navigating in the current tab.
-- **Compact header buttons:** All visible single-icon toolbar buttons (such as Account, Downloads, and Tab Search) now appear in the compact sidebar header alongside pinned extensions and the overflow menu.
-- **Content-aware compact top bar (`uc.floatingurlbar.compact.hover-reveal`):** Top-edge hover reveal is now disabled when nothing remains on the top toolbar, preventing accidental triggers over web pages. When a populated Bookmarks Toolbar, wide widgets, or top window controls (macOS or narrow sidebars) are present, resting the pointer at the top edge reveals only what remains (collapsing an empty navigation bar and hiding the `Import bookmarks...` button). Set `uc.floatingurlbar.compact.hover-reveal = false` for click-only reveal.
-- **Menubar and visual fixes:** Pressing `F10` or `Alt` in compact mode now reveals only the menubar without flashing an empty navigation bar underneath, and no longer places relocated window controls over `File` and `Edit` when the sidebar is on the left. Sidebar button popups no longer flash the top bar, and `Ctrl+K`/`Ctrl+L` no longer briefly flash search or site icons inside the sidebar address field.
-- **Instant floating transitions:** Removed `uc.floatingurlbar.animate`; the floating URL bar now opens and closes instantly across horizontal, compact, and click-to-float layouts on Firefox 157+.
-- **Installers and cleanup:** Simplified the Bash and PowerShell installers while improving parity: shared Linux/macOS AutoConfig setup batches into a single `sudo` prompt, external Linux/macOS startup caches are cleared automatically, symlinked customizations in `chrome/` are preserved during `--remove-autoconfig` / `-RemoveAutoconfig`, and Windows reports a clear message for unsupported Microsoft Store (`WindowsApps`) installs.
+## Highlights
 
-After updating, restart Firefox and clear the startup cache through `about:support` if needed. Existing preferences remain unchanged, except for the removed `uc.floatingurlbar.animate` preference.
+- **Pre-registered preferences in `about:config`:** All `uc.floatingurlbar.*` preferences are now registered with their defaults on startup, so they appear immediately in `about:config` and work cleanly with Firefox's **Reset** button.
+- **Customizable bar geometry via `userChrome.css`:** Added `--floatingurlbar-width`, `--floatingurlbar-top-offset`, and `--floatingurlbar-radius` alongside `--floatingurlbar-dim-opacity` for tweaking the centered bar without editing the mod's stylesheet.
+- **Release-pinned one-command installers:** One-command installs now use the latest tagged release instead of the `main` branch, and verify it against `SHA256SUMS` (when present) before running. Pass `--main` (Linux/macOS) or `-Main` (Windows) for the unreleased branch.
+- **Graceful version guard:** Added an explicit Firefox 157+ / split-popover compatibility check so unsupported versions and ESR bail out cleanly instead of half-applying layout rules.
+
+## Performance & Cleanup
+
+- **Faster startup:** Removed `// @ignorecache` so Firefox caches the script's compiled bytecode across startups.
+- **Lower idle & interaction overhead:** Compact-mode observers and listeners now exist only while compact mode is on. Pointer movement is tracked only when the top toolbar has something to reveal, and never forces a style recalculation.
+- Simplified startup, teardown, and stylesheet code.
+
+## Docs & Demos
+
+- Re-recorded both default and compact-mode demos (`assets/demo.webp` reduced from 1.7 MB to 634 KB; `assets/compact-demo.webp` replaces the static screenshot).
+- Restructured `README.md` to surface compact mode near the top, fold advanced install/uninstall options, and place the AutoConfig security note ahead of install commands.
+
+## Updating
+
+- **One-command / release installs:** Re-run the installer command from the README.
+- **Git checkout:** Run `./update.sh`.
+
+After updating, restart Firefox (or click **Clear startup cache** in `about:support` if Firefox was running during installation). Existing preferences remain unchanged.
