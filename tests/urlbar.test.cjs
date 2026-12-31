@@ -3052,6 +3052,7 @@ test("compact hover-reveal preference disables dwell reveal while keeping click 
         "uc.floatingurlbar.compact.hover-reveal": false
     } });
     s.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    s.window.emit("resize");
     // Hovering the top strip must not arm reveal when disabled.
     s.toolbox.emit("mousemove", { clientX: 50, clientY: 1 });
     s.advance(1000);
@@ -3317,8 +3318,8 @@ test("compact observers and pointer listeners exist only while a layout can use 
     check(empty, idle, "top toolbar emptied again");
 });
 
-test("a burst of observer callbacks shares one layout pass per frame", () => {
-    // Catches: a layout pass per mutation (jank while customizing or resizing), or a
+test("a burst of mutations shares one layout pass per frame", () => {
+    // Catches: a layout pass per mutation (jank while customizing), or a
     // frame handle that is never cleared and so blocks every later update.
     const s = compactSetup({ raf: true });
     assert.equal(s.toolbox.hasAttribute("floatingurlbar-compact-ready"), true, "startup does not wait for a frame");
@@ -3328,8 +3329,7 @@ test("a burst of observer callbacks shares one layout pass per frame", () => {
         s.mutate([s.widget("PersonalToolbar"), "collapsed", "false"]);
         s.mutate([s.toolbox, "tabs-hidden", ""]);
         s.mutate([s.root, "customtitlebar", ""]);
-        s.resizeSidebar(width - 1);
-        s.resizeSidebar(width);
+        s.widget("sidebar-container").clientWidth = width;
         assert.equal(s.frames.size, 1);
         assert.equal(layoutSyncs(s), 0);
         s.flushFrames();
@@ -3344,7 +3344,7 @@ test("leaving compact mode or closing the window cancels a queued layout pass", 
     for (const leave of [s => s.setPref(COMPACT, false), s => s.setPref("uc.floatingurlbar.enabled", false),
         s => s.setPref("sidebar.visibility", "expand-on-hover"), s => s.window.emit("unload")]) {
         const s = compactSetup({ raf: true });
-        s.resizeSidebar(250);
+        s.mutate([s.toolbox, "tabs-hidden", ""]);
         assert.equal(s.frames.size, 1);
         leave(s);
         assert.equal(s.frames.size, 0);
@@ -3367,7 +3367,8 @@ test("layout swaps that would flash sync at once and absorb a queued frame", () 
         ["mixed batch", s => s.mutate([s.toolbox, "tabs-hidden", ""], [s.root, "sizemode", "normal"])]
     ]) {
         const s = compactSetup({ raf: true });
-        s.resizeSidebar(250);
+        s.widget("sidebar-container").clientWidth = 250;
+        s.mutate([s.toolbox, "tabs-hidden", ""]);
         assert.equal(s.frames.size, 1, name);
         s.styleReads.length = 0;
         act(s);
@@ -3390,11 +3391,84 @@ test("layout swaps that would flash sync at once and absorb a queued frame", () 
     // F10/Alt need the menubar visible before Firefox's own key handler, whatever is queued.
     for (const key of ["F10", "Alt"]) {
         const s = compactSetup({ raf: true });
-        s.resizeSidebar(250);
+        s.mutate([s.toolbox, "tabs-hidden", ""]);
         let visible = false;
         s.key(key, {}, () => { visible = s.toolbox.hasAttribute("floatingurlbar-native-focus"); });
         assert.equal(visible, true, key);
         assert.equal(s.frames.size, 1, `${key} neither defers its reveal nor drops the queued pass`);
+    }
+});
+
+test("a sidebar resize places controls before paint and absorbs a queued frame", () => {
+    // Catches: deferring the resize pass to a frame, which paints buttons at their old
+    // positions, or leaving the queued mutation pass to repeat the same work.
+    const s = compactSetup({ raf: true });
+    const row = () => s.widget("stop-reload-button").style.getPropertyValue("--floatingurlbar-compact-row");
+    assert.equal(row(), "0");
+    s.mutate([s.toolbox, "tabs-hidden", ""]);
+    assert.equal(s.frames.size, 1);
+    s.styleReads.length = 0;
+    s.resizeSidebar(120);
+    assert.equal(row(), "1");
+    assert.equal(s.frames.size, 0);
+    s.flushFrames();
+    assert.equal(layoutSyncs(s), 1);
+});
+
+test("click-only reveals survive a quick return or second click and end at the header", () => {
+    // Catches: without hover reveal, a stale hide timer closing the toolbar under the
+    // pointer, a stale reveal reopening it on hover, or an idle mousemove listener.
+    const start = () => {
+        const s = compactSetup({ prefs: { [HOVER_REVEAL]: false } });
+        const moves = () => (s.toolbox.listeners.get("mousemove") || []).length;
+        const check = (open, message) => {
+            assert.equal(s.toolbox.hasAttribute(REVEAL_ATTR), open, message);
+            assert.equal(moves(), open ? 1 : 0, `${message}: listener follows the reveal`);
+        };
+        const click = () => {
+            s.toolbox.emit("mousedown", { target: s.widget("urlbar-container"), button: 0 });
+            s.window.emit("mouseup", {});
+        };
+        check(false, "idle");
+        click();
+        check(true, "clicked");
+        return { s, check, click };
+    };
+    const leave = s => s.toolbox.emit("mouseleave", { target: s.toolbox });
+
+    const back = start();
+    leave(back.s);
+    back.s.advance(299);
+    back.s.toolbox.emit("mousemove", { clientX: 60, clientY: 20 });
+    back.s.advance(1000);
+    back.check(true, "returned within the grace");
+    leave(back.s);
+    back.s.advance(300);
+    back.check(false, "left for good");
+
+    // No move is delivered here, so the press itself has to cancel the old timer.
+    const again = start();
+    leave(again.s);
+    again.s.advance(200);
+    again.click();
+    again.s.advance(1000);
+    again.check(true, "clicked again within the grace");
+
+    const header = start();
+    header.s.toolbox.emit("mousemove", { clientX: 5, clientY: 20, target: { closest: () => header.s.bar } });
+    header.check(false, "reached the permanent header");
+    header.s.toolbox.emit("mousemove", { clientX: 60, clientY: 1 });
+    header.s.advance(1000);
+    header.check(false, "hovering back needs a click");
+
+    for (const [name, end] of [["blur", s => s.window.emit("blur", { target: s.window })],
+        ["compact off", s => s.setPref(COMPACT, false)], ["unload", s => s.window.emit("unload")]]) {
+        const { s, check } = start();
+        leave(s);
+        end(s);
+        check(false, name);
+        s.advance(1000);
+        check(false, `${name}, after the grace`);
     }
 });
 

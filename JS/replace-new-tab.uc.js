@@ -1110,12 +1110,20 @@
             clearTimeout(dwellTimer);
             dwellTimer = 0;
         };
-        const forgetReveal = () => {
-            stopDwell();
+        const dropReveal = () => {
+            if (!toolbox.hasAttribute(revealAttr)) return;
+            toolbox.removeAttribute(revealAttr);
+            syncRevealListener();
+        };
+        const cancelHide = () => {
             clearTimeout(forgetTimer);
             forgetTimer = 0;
+        };
+        const forgetReveal = () => {
+            stopDwell();
+            cancelHide();
             dwellX = dwellY = null;
-            toolbox.removeAttribute(revealAttr);
+            dropReveal();
         };
         const releaseToolboxPress = () => {
             toolbox.removeAttribute(pressAttr);
@@ -1126,8 +1134,7 @@
         // A stationary pointer on the strip arms the reveal after a short
         // dwell; brushing past cannot arm it, a press still opens at once.
         const onRevealMove = event => {
-            clearTimeout(forgetTimer);
-            forgetTimer = 0;
+            cancelHide();
             if (!cachedLayoutActive || !toolbox.hasAttribute(hasTopbarAttr)) {
                 forgetReveal();
                 return;
@@ -1137,7 +1144,7 @@
                 // drops the stale readiness instead of holding the reveal.
                 if (event.target?.closest?.(pressIgnore)) {
                     dwellX = dwellY = null;
-                    toolbox.removeAttribute(revealAttr);
+                    dropReveal();
                 }
                 return;
             }
@@ -1166,10 +1173,12 @@
                 }
             }, DWELL_MS);
         };
-        // Pointer moves are a hot path: listen only while a hover can reveal something.
+        // Pointer moves are a hot path: listen only while a hover can reveal something
+        // or a reveal is open, which click-only mode also has to hold and drop.
         const syncRevealListener = () => {
             const wanted = !!detachCompactRuntime && isCompactPrefEnabled() &&
-                compactHoverRevealEnabled() && toolbox.hasAttribute(hasTopbarAttr);
+                toolbox.hasAttribute(hasTopbarAttr) &&
+                (toolbox.hasAttribute(revealAttr) || compactHoverRevealEnabled());
             if (wanted === revealMoveAttached) return;
             if (wanted) toolbox.addEventListener("mousemove", onRevealMove, true);
             else toolbox.removeEventListener("mousemove", onRevealMove, true);
@@ -1378,7 +1387,7 @@
             }
             syncRevealListener();
         };
-        // Observers can fire in bursts; one layout pass per frame is enough.
+        // Mutations can arrive in bursts; one layout pass per frame is enough.
         const scheduleSync = () => {
             if (typeof window.requestAnimationFrame !== "function") {
                 syncControls();
@@ -1400,8 +1409,11 @@
                 event.target?.closest?.(pressIgnore)) {
                 return;
             }
+            // A hide still pending from an earlier leave must not close this reveal.
+            cancelHide();
             toolbox.setAttribute(pressAttr, "");
             toolbox.setAttribute(revealAttr, "");
+            syncRevealListener();
             if (detachPressListeners) return;
 
             // A missed mouseup (released outside the window) would strand the
@@ -1454,10 +1466,10 @@
             dwellX = dwellY = null;
             // Hold the attribute through the hide grace so a quick re-entry
             // stays open instead of waiting for the dwell again.
-            clearTimeout(forgetTimer);
+            cancelHide();
             forgetTimer = setTimeout(() => {
                 forgetTimer = 0;
-                toolbox.removeAttribute(revealAttr);
+                dropReveal();
             }, revealGraceMs);
         };
         const onRevealBlur = event => {
@@ -1511,8 +1523,9 @@
 
             // Its guaranteed first delivery also rereads the layout after a preference
             // change whose media query had not been re-evaluated during the notification.
+            // It runs between layout and paint, so waiting a frame would paint stale positions.
             let sidebarObserver = new window.ResizeObserver(() => {
-                if (active) scheduleSync();
+                if (active) syncControls();
             });
             sidebarObserver.observe(sidebar);
             if (menubar) sidebarObserver.observe(menubar);
