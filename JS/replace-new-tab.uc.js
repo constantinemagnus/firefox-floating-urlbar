@@ -2,7 +2,6 @@
 // @name        Replace New Tab
 // @description Zen-style new tab: Ctrl/Cmd+T opens the centred URL bar; Enter opens the result in a new tab.
 // @include     main
-// @ignorecache
 // ==/UserScript==
 
 /* This file is licensed under the MIT License.
@@ -189,6 +188,36 @@
     const isCompactPrefEnabled = () => isEnabled() &&
         Services.prefs.getBoolPref(PREF_COMPACT, false) &&
         Services.prefs.getStringPref(PREF_SIDEBAR_VISIBILITY, "") !== "expand-on-hover";
+    // The compact CSS anchors the sidebar only while its layout is displayed.
+    const isSidebarAnchored = sidebar => !!sidebar &&
+        window.getComputedStyle(sidebar)?.anchorName === "--floatingurlbar-sidebar";
+
+    // ---------------------------------------------------------------
+    // Teardown: one unload listener undoes everything, in the order registered
+    // ---------------------------------------------------------------
+
+    const cleanups = [];
+    const onCleanup = callback => {
+        cleanups.push(callback);
+    };
+    const listen = (target, type, listener, capture = false) => {
+        target.addEventListener(type, listener, capture);
+        onCleanup(() => target.removeEventListener(type, listener, capture));
+    };
+    const observePref = (name, callback) => {
+        Services.prefs.addObserver(name, callback);
+        onCleanup(() => Services.prefs.removeObserver(name, callback));
+    };
+    window.addEventListener("unload", () => {
+        for (const cleanup of cleanups.splice(0)) {
+            try {
+                cleanup();
+            } catch (e) {
+                // One failed step must not skip the remaining ones.
+                console.error("[Replace New Tab] Cleanup step failed", e);
+            }
+        }
+    }, { once: true });
 
     function shouldHandle() {
         return isEnabled() &&
@@ -216,161 +245,6 @@
         // Intent and blank-tab reuse belong to the submission even when Ctrl+T
         // starts another query before a deferred destination lookup runs.
         return { session: editingSession, newTab: editingSession?.newTab ?? false, reuseEmpty: currentTabIsEmpty() };
-    }
-
-    // ---------------------------------------------------------------
-    // Redirecting "current tab" to "new tab" while a flow is active
-    // ---------------------------------------------------------------
-
-    function redirectCurrentToTab(result, reuseEmpty = currentTabIsEmpty()) {
-        // Like Firefox itself, reuse a blank tab instead of stacking another one.
-        if (reuseEmpty) {
-            return result;
-        }
-
-        if (result === "current") {
-            return "tab";
-        }
-
-        // In case Firefox changes the return value from a string to an object.
-        if (result && typeof result === "object" && result.where === "current") {
-            return { ...result, where: "tab" };
-        }
-
-        return result;
-    }
-
-    for (const [owner, name] of whereToOpenTargets) {
-        const original = owner[name];
-
-        owner[name] = function (...args) {
-            const result = original.apply(this, args);
-            const event = args[0];
-            const canRemember = event && typeof event === "object";
-            let navigation = canRemember && navigationEvents.get(event);
-
-            if (navigation && "destination" in navigation) {
-                return navigation.destination;
-            }
-
-            let context = navigation?.context || navigationContext;
-            if (!context && editingSession) {
-                context = captureNavigationContext();
-            }
-            if (context && canRemember && !navigation) {
-                navigation = { context };
-                navigationEvents.set(event, navigation);
-            }
-            const destination = context?.newTab
-                ? redirectCurrentToTab(result, context.reuseEmpty) : result;
-            if ((editingSession || context?.session) && canRemember) {
-                navigation.destination = destination;
-            }
-            return destination;
-        };
-    }
-
-    log("wrapped", whereToOpenTargets.map(([, name]) => name).join(", "));
-
-    // Carry the originating session through Firefox's asynchronous heuristic
-    // replay (pickResult receives the same event). Destination lookup alone is
-    // not a commit: Enter can confirm search mode without loading anything.
-    for (const [name, getEvent] of [
-        ["handleCommand", args => args[0]],
-        ["handleNavigation", args => args[0]?.event],
-        ["pickResult", args => args[0]?.event ?? args[1]],
-        ["openSearchEnginePage", args => args[1]?.event]
-    ]) {
-        if (typeof gURLBar[name] !== "function") {
-            continue;
-        }
-        const original = gURLBar[name];
-        gURLBar[name] = function (...args) {
-            const event = getEvent(args);
-            const canRemember = event && typeof event === "object";
-            const previous = navigationContext;
-            const navigation = canRemember && navigationEvents.get(event);
-            // Already submitted navigations keep their destination across a toggle.
-            if (!isEnabled() && !navigation && !previous) {
-                return original.apply(this, args);
-            }
-            const context = navigation?.context || previous || captureNavigationContext();
-            if (canRemember && !navigation) {
-                navigationEvents.set(event, { context });
-            }
-            if (name === "handleNavigation" && editingSession && context.session === editingSession &&
-                (gURLBar.untrimmedValue || gURLBar.view.selectedResult)) {
-                // The handler may return before its heuristic reaches pickResult.
-                editingSession.pendingNavigation = context;
-            }
-            navigationContext = context;
-            try {
-                if (name === "openSearchEnginePage" && context.newTab && args[1]?.where !== undefined) {
-                    // Engine-menu actions supply a destination without a lookup.
-                    args[1] = { ...args[1], where: redirectCurrentToTab(args[1].where, context.reuseEmpty) };
-                }
-                return original.apply(this, args);
-            } finally {
-                if (name === "pickResult" && context.session?.pendingNavigation === context) {
-                    // A result that only confirms search mode leaves editing active.
-                    context.session.pendingNavigation = null;
-                }
-                navigationContext = previous;
-            }
-        };
-        log("wrapped submission hook", `gURLBar.${name}`);
-    }
-
-    for (const [owner, name] of commitTargets) {
-        const original = owner[name];
-        owner[name] = function (...args) {
-            const context = navigationContext ||
-                (name === "_loadURL" && navigationEvents.get(args[1])?.context);
-            if (editingSession && context?.session === editingSession) {
-                // Finish before Firefox blurs the input or opens a tab. Leave
-                // address restoration and failed-load handling to Firefox.
-                endFlow();
-            }
-            return original.apply(this, args);
-        };
-        log("wrapped commit hook", owner === gURLBar
-            ? `gURLBar.${name}` : `gURLBar.controller.parentController.${name}`);
-    }
-
-    if (typeof gURLBar.controller?.resolveFallbackNavigation === "function") {
-        const original = gURLBar.controller.resolveFallbackNavigation;
-        gURLBar.controller.resolveFallbackNavigation = function (...args) {
-            const context = navigationContext;
-            return original.apply(this, args).then(result => {
-                // A resolved fixup goes straight to the private load method,
-                // without pickResult/event replay. A heuristic may instead enter
-                // search mode, so leave its completion to the commit wrappers.
-                if (result.fixup && !result.heuristicResult && editingSession &&
-                    context?.session === editingSession) {
-                    endFlow();
-                }
-                return result;
-            });
-        };
-        log("wrapped fallback-navigation hook", "gURLBar.controller.resolveFallbackNavigation");
-    }
-
-    if (typeof gURLBar.setURI === "function") {
-        const original = gURLBar.setURI;
-        gURLBar.setURI = function (...args) {
-            const update = args[0];
-            // Location notifications include session-restore state; formatter updates do not.
-            const isLocationChange = update?.uri
-                ? "dueToSessionRestore" in update : update?.spec && args.length >= 3;
-            // Only hold updates while the user is editing. A shortcut a page
-            // claimed (e.g. a Ctrl+K command palette) must not freeze the address.
-            if (editingSession && isLocationChange &&
-                !update.dueToTabSwitch && !args[1] &&
-                (urlbar.hasAttribute("focused") || urlbarPopups.size > 0)) {
-                return;
-            }
-            return original.apply(this, args);
-        };
     }
 
     // ---------------------------------------------------------------
@@ -532,6 +406,161 @@
     }
 
     // ---------------------------------------------------------------
+    // Redirecting "current tab" to "new tab" while a flow is active
+    // ---------------------------------------------------------------
+
+    function redirectCurrentToTab(result, reuseEmpty = currentTabIsEmpty()) {
+        // Like Firefox itself, reuse a blank tab instead of stacking another one.
+        if (reuseEmpty) {
+            return result;
+        }
+
+        if (result === "current") {
+            return "tab";
+        }
+
+        // In case Firefox changes the return value from a string to an object.
+        if (result && typeof result === "object" && result.where === "current") {
+            return { ...result, where: "tab" };
+        }
+
+        return result;
+    }
+
+    for (const [owner, name] of whereToOpenTargets) {
+        const original = owner[name];
+
+        owner[name] = function (...args) {
+            const result = original.apply(this, args);
+            const event = args[0];
+            const canRemember = event && typeof event === "object";
+            let navigation = canRemember && navigationEvents.get(event);
+
+            if (navigation && "destination" in navigation) {
+                return navigation.destination;
+            }
+
+            let context = navigation?.context || navigationContext;
+            if (!context && editingSession) {
+                context = captureNavigationContext();
+            }
+            if (context && canRemember && !navigation) {
+                navigation = { context };
+                navigationEvents.set(event, navigation);
+            }
+            const destination = context?.newTab
+                ? redirectCurrentToTab(result, context.reuseEmpty) : result;
+            if ((editingSession || context?.session) && canRemember) {
+                navigation.destination = destination;
+            }
+            return destination;
+        };
+    }
+
+    log("wrapped", whereToOpenTargets.map(([, name]) => name).join(", "));
+
+    // Carry the originating session through Firefox's asynchronous heuristic
+    // replay (pickResult receives the same event). Destination lookup alone is
+    // not a commit: Enter can confirm search mode without loading anything.
+    for (const [name, getEvent] of [
+        ["handleCommand", args => args[0]],
+        ["handleNavigation", args => args[0]?.event],
+        ["pickResult", args => args[0]?.event ?? args[1]],
+        ["openSearchEnginePage", args => args[1]?.event]
+    ]) {
+        if (typeof gURLBar[name] !== "function") {
+            continue;
+        }
+        const original = gURLBar[name];
+        gURLBar[name] = function (...args) {
+            const event = getEvent(args);
+            const canRemember = event && typeof event === "object";
+            const previous = navigationContext;
+            const navigation = canRemember && navigationEvents.get(event);
+            // Already submitted navigations keep their destination across a toggle.
+            if (!isEnabled() && !navigation && !previous) {
+                return original.apply(this, args);
+            }
+            const context = navigation?.context || previous || captureNavigationContext();
+            if (canRemember && !navigation) {
+                navigationEvents.set(event, { context });
+            }
+            if (name === "handleNavigation" && editingSession && context.session === editingSession &&
+                (gURLBar.untrimmedValue || gURLBar.view.selectedResult)) {
+                // The handler may return before its heuristic reaches pickResult.
+                editingSession.pendingNavigation = context;
+            }
+            navigationContext = context;
+            try {
+                if (name === "openSearchEnginePage" && context.newTab && args[1]?.where !== undefined) {
+                    // Engine-menu actions supply a destination without a lookup.
+                    args[1] = { ...args[1], where: redirectCurrentToTab(args[1].where, context.reuseEmpty) };
+                }
+                return original.apply(this, args);
+            } finally {
+                if (name === "pickResult" && context.session?.pendingNavigation === context) {
+                    // A result that only confirms search mode leaves editing active.
+                    context.session.pendingNavigation = null;
+                }
+                navigationContext = previous;
+            }
+        };
+        log("wrapped submission hook", `gURLBar.${name}`);
+    }
+
+    for (const [owner, name] of commitTargets) {
+        const original = owner[name];
+        owner[name] = function (...args) {
+            const context = navigationContext ||
+                (name === "_loadURL" && navigationEvents.get(args[1])?.context);
+            if (editingSession && context?.session === editingSession) {
+                // Finish before Firefox blurs the input or opens a tab. Leave
+                // address restoration and failed-load handling to Firefox.
+                endFlow();
+            }
+            return original.apply(this, args);
+        };
+        log("wrapped commit hook", owner === gURLBar
+            ? `gURLBar.${name}` : `gURLBar.controller.parentController.${name}`);
+    }
+
+    if (typeof gURLBar.controller?.resolveFallbackNavigation === "function") {
+        const original = gURLBar.controller.resolveFallbackNavigation;
+        gURLBar.controller.resolveFallbackNavigation = function (...args) {
+            const context = navigationContext;
+            return original.apply(this, args).then(result => {
+                // A resolved fixup goes straight to the private load method,
+                // without pickResult/event replay. A heuristic may instead enter
+                // search mode, so leave its completion to the commit wrappers.
+                if (result.fixup && !result.heuristicResult && editingSession &&
+                    context?.session === editingSession) {
+                    endFlow();
+                }
+                return result;
+            });
+        };
+        log("wrapped fallback-navigation hook", "gURLBar.controller.resolveFallbackNavigation");
+    }
+
+    if (typeof gURLBar.setURI === "function") {
+        const original = gURLBar.setURI;
+        gURLBar.setURI = function (...args) {
+            const update = args[0];
+            // Location notifications include session-restore state; formatter updates do not.
+            const isLocationChange = update?.uri
+                ? "dueToSessionRestore" in update : update?.spec && args.length >= 3;
+            // Only hold updates while the user is editing. A shortcut a page
+            // claimed (e.g. a Ctrl+K command palette) must not freeze the address.
+            if (editingSession && isLocationChange &&
+                !update.dueToTabSwitch && !args[1] &&
+                (urlbar.hasAttribute("focused") || urlbarPopups.size > 0)) {
+                return;
+            }
+            return original.apply(this, args);
+        };
+    }
+
+    // ---------------------------------------------------------------
     // Wiring: command + key
     // ---------------------------------------------------------------
 
@@ -564,13 +593,13 @@
             urlbar.removeAttribute(CONTROLS_OPEN_ATTR);
         }
     };
-    Services.prefs.addObserver(PREF_ENABLED, syncEnabled);
+    observePref(PREF_ENABLED, syncEnabled);
     syncEnabled();
 
     // Let Firefox handle Ctrl/Cmd+L and URL-bar Ctrl/Cmd+K normally; only opt into
     // floating. Compact Ctrl+K bypasses a separate search bar; other layouts keep
     // its native behavior. Both shortcuts restore current-tab navigation after Ctrl+T.
-    window.addEventListener("keydown", event => {
+    listen(window, "keydown", event => {
         const accel = Services.appinfo.OS === "Darwin"
             ? event.metaKey && !event.ctrlKey
             : event.ctrlKey && !event.metaKey;
@@ -591,12 +620,10 @@
         const separateSearchBar = shortcut === "k"
             ? (document.getElementById("searchbar") || document.getElementById("searchbar-new"))
             : null;
-        const sidebar = separateSearchBar ? document.getElementById("sidebar-container") : null;
-        // The CSS anchor exists only while the compact layout is actually displayed.
-        const compactSearch = shortcut === "k" && separateSearchBar && sidebar &&
+        const compactSearch = separateSearchBar &&
             typeof gURLBar.searchModeShortcut === "function" &&
-            window.getComputedStyle(sidebar).anchorName === "--floatingurlbar-sidebar";
-        if (shortcut === "k" && separateSearchBar && !compactSearch) {
+            isSidebarAnchored(document.getElementById("sidebar-container"));
+        if (separateSearchBar && !compactSearch) {
             return;
         }
 
@@ -620,7 +647,7 @@
 
     // A mouse-created tab may keep the input focused, so blur alone cannot
     // distinguish it from the explicitly activated bar in the previous tab.
-    gBrowser.tabContainer.addEventListener("TabSelect", () => {
+    listen(gBrowser.tabContainer, "TabSelect", () => {
         endFlow();
     });
 
@@ -655,11 +682,12 @@
         attributes: true,
         attributeFilter: ["open"]
     });
+    onCleanup(() => observer.disconnect());
 
     // Blur can cancel even when the results view never opened. Schedule that
     // first, then release the visual hold: these have different timing because
     // a result click or an asynchronously built menu may still be in flight.
-    urlbarInput.addEventListener("blur", () => {
+    listen(urlbarInput, "blur", () => {
         scheduleCancellation();
         const session = editingSession;
         const recentBarClick = Date.now() - lastBarMouseDownAt < RECENT_BAR_CLICK_MS;
@@ -686,7 +714,7 @@
 
     // Escape cancels. Enter belongs to Firefox: it may confirm a search mode
     // without navigating, so it must not start a flow-completion timer.
-    document.addEventListener("keydown", event => {
+    listen(document, "keydown", event => {
         if (editingSession?.newTab && canHandleEscape(event)) {
             endFlow({ revert: true, refocus: true });
         }
@@ -745,7 +773,7 @@
     // Firefox may build the menu asynchronously, so do not time out this flag.
     // A newer mouse click, key press or menu dismissal clears it, preventing an
     // unrelated popup from inheriting a previous click's floating state.
-    window.addEventListener("mousedown", event => {
+    listen(window, "mousedown", event => {
         if (!isEnabled()) return;
         const inBar = urlbar.contains(event.target);
         centeredAtMouseDown = inBar && urlbar.matches(CENTERED_SELECTOR);
@@ -773,12 +801,9 @@
                     }
                     urlbarInput.focus();
                     urlbarInput.select();
-                } else {
-                    const sidebar = document.getElementById("sidebar-container");
-                    if (isCompactPrefEnabled() &&
-                        sidebar && window.getComputedStyle(sidebar).anchorName === "--floatingurlbar-sidebar") {
-                        urlbar.setAttribute(SIDEBAR_EDIT_ATTR, "");
-                    }
+                } else if (isCompactPrefEnabled() &&
+                    isSidebarAnchored(document.getElementById("sidebar-container"))) {
+                    urlbar.setAttribute(SIDEBAR_EDIT_ATTR, "");
                 }
             }
         }
@@ -786,7 +811,7 @@
 
     // Empty sidebar backgrounds do not necessarily move native focus. Dismiss
     // after the click so tabs, sidebar controls and their menus act first.
-    window.addEventListener("click", event => {
+    listen(window, "click", event => {
         if (!isCompactPrefEnabled() || event.button !== 0 || event.defaultPrevented || urlbarPopups.size !== 0 ||
             !(urlbar.hasAttribute(SIDEBAR_EDIT_ATTR) || urlbar.hasAttribute(ACTIVE_ATTR)) ||
             document.activeElement !== urlbarInput) {
@@ -817,7 +842,7 @@
         gBrowser.selectedBrowser.focus();
     });
 
-    window.addEventListener("keydown", event => {
+    listen(window, "keydown", event => {
         centeredAtMouseDown = false;
 
         if (!canHandleEscape(event)) {
@@ -844,7 +869,7 @@
         urlbar.removeAttribute(HOLD_ATTR);
     }, true);
 
-    window.addEventListener("popupshowing", event => {
+    listen(window, "popupshowing", event => {
         if (!isEnabled()) return;
         if (Services.prefs.getBoolPref(PREF_DEBUG, false)) log(
             "popupshowing", event.target?.id || event.target?.localName,
@@ -879,7 +904,7 @@
         }, 500);
     }, true);
 
-    window.addEventListener("popupshown", event => {
+    listen(window, "popupshown", event => {
         if (isEnabled() && belongsToUrlbar(event.target)) {
             pendingPopups.delete(event.target);
             trackPopup(event.target);
@@ -888,7 +913,7 @@
         }
     }, true);
 
-    window.addEventListener("popuphidden", event => {
+    listen(window, "popuphidden", event => {
         const session = editingSession;
 
         if (!untrackPopup(event.target)) {
@@ -927,20 +952,25 @@
         scheduleCancellation();
     }, true);
 
-    window.addEventListener("unload", () => {
-        Services.prefs.removeObserver(PREF_ENABLED, syncEnabled);
+    onCleanup(() => {
         pendingPopups.clear();
         urlbarPopups.clear();
         endFlow();
         urlbar.removeAttribute(CONTROLS_OPEN_ATTR);
-        observer.disconnect();
-    }, { once: true });
+    });
 
-    // Compact mode keeps the address field visible, but F10/Alt still need access
-    // to the native menubar. Do not hide controls without anchor visibility support.
-    const toolbox = document.getElementById("navigator-toolbox");
-    if (toolbox && window.CSS?.supports("anchor-name: --a") &&
-        window.CSS.supports("position-visibility: always")) {
+    // ---------------------------------------------------------------
+    // Compact mode
+    // ---------------------------------------------------------------
+
+    function initCompactMode() {
+        // Compact mode keeps the address field visible, but F10/Alt still need access
+        // to the native menubar. Do not hide controls without anchor visibility support.
+        const toolbox = document.getElementById("navigator-toolbox");
+        if (!toolbox || !window.CSS?.supports("anchor-name: --a") ||
+            !window.CSS.supports("position-visibility: always")) {
+            return;
+        }
         const nativeFocusAttr = "floatingurlbar-native-focus";
         const onToolbarKey = event => {
             if (event.type === "keyup" && event.key !== "Alt") return;
@@ -952,229 +982,386 @@
                 setTimeout(() => toolbox.removeAttribute(nativeFocusAttr), 0);
             }
         };
-        window.addEventListener("keydown", onToolbarKey, true);
-        window.addEventListener("keypress", onToolbarKey, true);
-        window.addEventListener("keyup", onToolbarKey, true);
+        listen(window, "keydown", onToolbarKey, true);
+        listen(window, "keypress", onToolbarKey, true);
+        listen(window, "keyup", onToolbarKey, true);
+        onCleanup(() => toolbox.removeAttribute(nativeFocusAttr));
 
         // Keep Firefox's customization order without moving its widgets out of
         // their native toolbar. Reserve enough sidebar space when buttons wrap.
         const sidebar = document.getElementById("sidebar-container");
         const target = document.getElementById("nav-bar-customization-target");
         const container = document.getElementById("urlbar-container");
-        if (sidebar && target && container && typeof window.ResizeObserver === "function") {
-            const placeholder = document.createElementNS("http://www.w3.org/1999/xhtml", "button");
-            placeholder.id = "floatingurlbar-sidebar-placeholder";
-            placeholder.type = "button";
-            placeholder.tabIndex = -1;
-            // Keep focus on the real input until the click can refocus it.
-            placeholder.addEventListener("mousedown", event => {
-                if (event.button === 0) event.preventDefault();
-            });
-            placeholder.addEventListener("click", () => urlbarInput.focus());
-            const controlAttr = "floatingurlbar-compact-control";
-            const compactReadyAttr = "floatingurlbar-compact-ready";
-            const hasTopbarAttr = "floatingurlbar-compact-has-topbar";
-            const emptyNavbarAttr = "floatingurlbar-compact-empty-navbar";
-            const columnProp = "--floatingurlbar-compact-column";
-            const rowProp = "--floatingurlbar-compact-row";
-            const inputTopProp = "--floatingurlbar-compact-input-top";
-            const headerHeightProp = "--floatingurlbar-compact-header-height";
-            const sidebarWidthProp = "--floatingurlbar-compact-sidebar-width";
-            const menubarHeightProp = "--floatingurlbar-compact-menubar-height";
-            const menubar = document.getElementById("toolbar-menubar");
-            const captionAttr = "floatingurlbar-compact-caption";
-            const captionOffsetProp = "--floatingurlbar-compact-caption-offset";
-            const captions = [...toolbox.querySelectorAll(".titlebar-buttonbox-container")];
-            const spacerTags = new Set(["toolbarspring", "toolbarspacer", "toolbarseparator"]);
-            const personalIgnoredIds = new Set(["personal-bookmarks", "personal-toolbar-empty", "import-button"]);
-            const isVisibleControl = node => {
-                if (!node || (node.hasAttribute("collapsed") && node.getAttribute("collapsed") !== "false")) {
-                    return false;
-                }
-                const nodeStyle = window.getComputedStyle(node);
-                return nodeStyle.display !== "none" && nodeStyle.visibility !== "collapse";
-            };
-            const hasPersonalToolbarContent = toolbar => {
-                if (!isVisibleControl(toolbar)) {
-                    return false;
-                }
-                const items = document.getElementById("PlacesToolbarItems");
-                if (items && toolbar.contains(items) && isVisibleControl(items) &&
-                    (items.children?.length ?? 0) > 0) {
-                    return true;
-                }
-                return [...(toolbar.children || [])].some(node =>
-                    node.localName !== "toolbartabstop" &&
-                    !spacerTags.has(node.localName) &&
-                    !personalIgnoredIds.has(node.id) &&
-                    isVisibleControl(node));
-            };
-            let controls = new Set();
-            const setProperty = (node, name, value) => {
-                if (node.style.getPropertyValue(name) !== value) {
-                    node.style.setProperty(name, value);
-                }
-            };
-            const releaseControl = node => {
-                node.removeAttribute(controlAttr);
-                node.style.removeProperty(columnProp);
-                node.style.removeProperty(rowProp);
-            };
-            const clearControls = () => {
-                for (const node of controls) releaseControl(node);
-                controls.clear();
-                document.documentElement.style.removeProperty(inputTopProp);
-                document.documentElement.style.removeProperty(headerHeightProp);
-                document.documentElement.style.removeProperty(sidebarWidthProp);
-                document.documentElement.style.removeProperty(menubarHeightProp);
-                document.documentElement.style.removeProperty(captionOffsetProp);
-                for (const node of captions) node.removeAttribute(captionAttr);
-                toolbox.removeAttribute(hasTopbarAttr);
-                toolbox.removeAttribute(emptyNavbarAttr);
-                toolbox.removeAttribute(compactReadyAttr);
-            };
-            const syncControls = () => {
-                if (!compactEnabled()) {
-                    forgetReveal();
-                    releaseToolboxPress();
-                    toolbox.removeAttribute(nativeFocusAttr);
-                    clearControls();
-                    placeholder.remove();
-                    urlbar.removeAttribute(SIDEBAR_EDIT_ATTR);
-                    return;
-                }
-                const style = window.getComputedStyle(document.documentElement);
-                const step = Number.parseFloat(style.getPropertyValue("--floatingurlbar-compact-step"));
-                const inputHeight = Number.parseFloat(style.getPropertyValue("--floatingurlbar-compact-input-height"));
-                if (!(step > 0 && inputHeight > 0)) {
-                    clearControls();
-                    return;
-                }
-                const layoutActive = compactLayoutActive();
-                let next = new Set();
-                let afterField = false;
-                let hasUnrelocatedWidget = false;
-                for (const node of target.children) {
-                    if (node === container) {
-                        afterField = true;
-                        continue;
-                    }
-                    // Include all visible single-icon toolbar buttons (before or after
-                    // the field); wide widgets such as zoom/edit controls stay on the
-                    // revealed toolbar.
-                    if (node.localName === "toolbarbutton" || node.id === "stop-reload-button" ||
-                        node.classList?.contains("unified-extensions-item")) {
-                        if (isVisibleControl(node)) {
-                            if (afterField && node.id === "unified-extensions-button") {
-                                next = new Set([node, ...next]);
-                            } else {
-                                next.add(node);
-                            }
-                        }
-                    } else if (!spacerTags.has(node.localName) && isVisibleControl(node)) {
-                        hasUnrelocatedWidget = true;
-                    }
-                }
-                // The overflow button sits beside the target in #nav-bar and cannot be
-                // customized. While Firefox shows it, keep it after the regular buttons,
-                // before pinned extensions (or after a leading Extensions button).
-                const overflowButton = document.getElementById("nav-bar-overflow-button");
-                if (overflowButton && window.getComputedStyle(overflowButton).display !== "none") {
-                    const ordered = [...next];
-                    const lastRegular = ordered.findLastIndex(node => node.id !== "unified-extensions-button" &&
-                        !node.classList?.contains("unified-extensions-item"));
-                    const at = lastRegular >= 0 ? lastRegular + 1
-                        : ordered[0]?.id === "unified-extensions-button" ? 1 : 0;
-                    ordered.splice(at, 0, overflowButton);
-                    next = new Set(ordered);
-                }
-                // Batch all layout reads before mutating attributes or styles.
-                // Keep the native instance; narrow sidebars use the toolbar.
-                const sidebarWidth = sidebar.clientWidth;
-                const collapsedNavbarByUs = toolbox.hasAttribute(emptyNavbarAttr);
-                // Temporary F10/Alt menubars keep their own native window controls on the
-                // menubar's trailing edge so relocating them does not cover File/Edit.
-                const menubarAutohide = !!(menubar && menubar.hasAttribute("autohide") &&
-                    menubar.getAttribute("autohide") !== "false");
-                const visibleCaption = document.documentElement.hasAttribute("customtitlebar")
-                    ? captions.find(node => !(menubarAutohide && node.parentElement === menubar) &&
-                        node.querySelector(".titlebar-buttonbox") &&
-                        window.getComputedStyle(node).display !== "none" &&
-                        (node.parentElement.getBoundingClientRect().height > 0 ||
-                            (collapsedNavbarByUs && node.parentElement.id === "nav-bar" &&
-                                isVisibleControl(node.parentElement)))) ?? null
-                    : null;
-                let caption = null;
-                let captionRect = null;
-                if (visibleCaption && (Services.appinfo.OS === "Linux" || Services.appinfo.OS === "WINNT")) {
-                    caption = visibleCaption;
-                    captionRect = caption.querySelector(".titlebar-buttonbox").getBoundingClientRect();
-                    if (!(captionRect?.width > 0 && captionRect.width + 16 <= sidebarWidth)) {
-                        caption = null;
-                        captionRect = null;
-                    }
-                }
-                const personalToolbar = document.getElementById("PersonalToolbar");
-                const hasExtraToolbar = hasPersonalToolbarContent(personalToolbar) ||
-                    [...(toolbox.children || [])].some(node =>
-                        node.localName === "toolbar" &&
-                        node.id !== "toolbar-menubar" &&
-                        node.id !== "TabsToolbar" &&
-                        node.id !== "nav-bar" &&
-                        node !== personalToolbar &&
-                        isVisibleControl(node) &&
-                        (node.id !== "notifications-toolbar" || node.getBoundingClientRect().height > 0));
-                const hasNavbarContent = hasUnrelocatedWidget || (!!visibleCaption && !caption);
-                const hasTopbar = hasNavbarContent || hasExtraToolbar;
-                const emptyNavbar = hasTopbar && !hasNavbarContent;
-                const captionOffset = caption ? Math.max(step, Math.ceil(captionRect.height) + 4) : 0;
-                const menubarHeight = menubar && !menubarAutohide && isVisibleControl(menubar)
-                    ? Math.ceil(menubar.getBoundingClientRect().height) : 0;
-                const columns = Math.max(1, Math.floor((sidebarWidth - 12) / step));
+        if (!sidebar || !target || !container || typeof window.ResizeObserver !== "function") {
+            return;
+        }
 
-                if (!urlbar.contains(placeholder)) urlbar.appendChild(placeholder);
-                if (!layoutActive || !hasTopbar) {
-                    forgetReveal();
+        const controlAttr = "floatingurlbar-compact-control";
+        const compactReadyAttr = "floatingurlbar-compact-ready";
+        const hasTopbarAttr = "floatingurlbar-compact-has-topbar";
+        const emptyNavbarAttr = "floatingurlbar-compact-empty-navbar";
+        const pressAttr = "floatingurlbar-compact-press";
+        const revealAttr = "floatingurlbar-compact-reveal";
+        const captionAttr = "floatingurlbar-compact-caption";
+        const columnProp = "--floatingurlbar-compact-column";
+        const rowProp = "--floatingurlbar-compact-row";
+        const inputTopProp = "--floatingurlbar-compact-input-top";
+        const headerHeightProp = "--floatingurlbar-compact-header-height";
+        const sidebarWidthProp = "--floatingurlbar-compact-sidebar-width";
+        const menubarHeightProp = "--floatingurlbar-compact-menubar-height";
+        const captionOffsetProp = "--floatingurlbar-compact-caption-offset";
+        const pressIgnore = `#urlbar, [${controlAttr}], #PanelUI-menu-button, [${captionAttr}], #toolbar-menubar`;
+        const spacerTags = new Set(["toolbarspring", "toolbarspacer", "toolbarseparator"]);
+        const personalIgnoredIds = new Set(["personal-bookmarks", "personal-toolbar-empty", "import-button"]);
+        const DWELL_MS = 200;
+        const DWELL_RADIUS = 10;
+        const DEFAULT_STRIP_HEIGHT = 3;
+        // Fallback for --floatingurlbar-compact-reveal-grace; matches the CSS
+        // hide delay (transition: visibility 0s 300ms).
+        const DEFAULT_REVEAL_GRACE_MS = 300;
+        // Root state changes that swap the whole layout; waiting a frame would flash.
+        const immediateRootAttrs = new Set(["sizemode", "inDOMFullscreen", "customizing"]);
+
+        const menubar = document.getElementById("toolbar-menubar");
+        const captions = [...toolbox.querySelectorAll(".titlebar-buttonbox-container")];
+        const placeholder = document.createElementNS("http://www.w3.org/1999/xhtml", "button");
+        placeholder.id = "floatingurlbar-sidebar-placeholder";
+        placeholder.type = "button";
+        placeholder.tabIndex = -1;
+        // Keep focus on the real input until the click can refocus it.
+        placeholder.addEventListener("mousedown", event => {
+            if (event.button === 0) event.preventDefault();
+        });
+        placeholder.addEventListener("click", () => urlbarInput.focus());
+
+        let controls = new Set();
+        let dwellTimer = 0;
+        let forgetTimer = 0;
+        let dwellX = null;
+        let dwellY = null;
+        let detachPressListeners = null;
+        let detachCompactRuntime = null;
+        let revealMoveAttached = false;
+        let syncFrame = null;
+        // Layout state for the pointer path, which must never read styles itself.
+        let cachedLayoutActive = false;
+        let cachedRevealStripTop = 0;
+        let cachedRevealStripHeight = DEFAULT_STRIP_HEIGHT;
+        let revealGraceMs = DEFAULT_REVEAL_GRACE_MS;
+
+        const compactLayoutActive = () => isCompactPrefEnabled() && isSidebarAnchored(sidebar);
+        const compactHoverRevealEnabled = () =>
+            Services.prefs.getBoolPref(PREF_COMPACT_HOVER_REVEAL, true);
+        // Read the trigger geometry instead of mirroring the CSS constants.
+        const revealStripHeight = () => {
+            const height = Number.parseFloat(window.getComputedStyle(toolbox, "::before")?.height);
+            return Number.isFinite(height) ? height : DEFAULT_STRIP_HEIGHT;
+        };
+        const parseGraceMs = value => {
+            const match = /^\s*(\d+(?:\.\d+)?|\.\d+)(ms|s)\s*$/i.exec(value);
+            if (!match) return DEFAULT_REVEAL_GRACE_MS;
+            const time = Number.parseFloat(match[1]);
+            return match[2].toLowerCase() === "s" ? time * 1000 : time;
+        };
+
+        const stopDwell = () => {
+            clearTimeout(dwellTimer);
+            dwellTimer = 0;
+        };
+        const forgetReveal = () => {
+            stopDwell();
+            clearTimeout(forgetTimer);
+            forgetTimer = 0;
+            dwellX = dwellY = null;
+            toolbox.removeAttribute(revealAttr);
+        };
+        const releaseToolboxPress = () => {
+            toolbox.removeAttribute(pressAttr);
+            detachPressListeners?.();
+            detachPressListeners = null;
+        };
+
+        // A stationary pointer on the strip arms the reveal after a short
+        // dwell; brushing past cannot arm it, a press still opens at once.
+        const onRevealMove = event => {
+            clearTimeout(forgetTimer);
+            forgetTimer = 0;
+            if (!cachedLayoutActive || !toolbox.hasAttribute(hasTopbarAttr)) {
+                forgetReveal();
+                return;
+            }
+            if (toolbox.hasAttribute(revealAttr)) {
+                // The permanent header stays usable on its own; reaching it
+                // drops the stale readiness instead of holding the reveal.
+                if (event.target?.closest?.(pressIgnore)) {
+                    dwellX = dwellY = null;
+                    toolbox.removeAttribute(revealAttr);
                 }
-                if (!hasTopbar) {
-                    releaseToolboxPress();
+                return;
+            }
+            // A held button is a press or drag, not a hover; the header and
+            // anything outside the reveal strip never arm the wait.
+            if (!compactHoverRevealEnabled() || event.buttons || event.target?.closest?.(pressIgnore) ||
+                !Number.isFinite(event.clientY) || event.clientY < cachedRevealStripTop ||
+                event.clientY >= cachedRevealStripTop + cachedRevealStripHeight) {
+                stopDwell();
+                dwellX = dwellY = null;
+                return;
+            }
+            // Tolerate small hand tremor within DWELL_RADIUS while resetting on sweeps.
+            if (dwellTimer && dwellX !== null && dwellY !== null &&
+                Math.hypot(event.clientX - dwellX, event.clientY - dwellY) <= DWELL_RADIUS) {
+                return;
+            }
+            dwellX = event.clientX;
+            dwellY = event.clientY;
+            stopDwell();
+            dwellTimer = setTimeout(() => {
+                dwellTimer = 0;
+                if (cachedLayoutActive && compactHoverRevealEnabled() &&
+                    toolbox.hasAttribute(hasTopbarAttr)) {
+                    toolbox.setAttribute(revealAttr, "");
                 }
-                if (placeholder.textContent !== urlbarInput.placeholder) {
-                    placeholder.textContent = urlbarInput.placeholder;
+            }, DWELL_MS);
+        };
+        // Pointer moves are a hot path: listen only while a hover can reveal something.
+        const syncRevealListener = () => {
+            const wanted = !!detachCompactRuntime && isCompactPrefEnabled() &&
+                compactHoverRevealEnabled() && toolbox.hasAttribute(hasTopbarAttr);
+            if (wanted === revealMoveAttached) return;
+            if (wanted) toolbox.addEventListener("mousemove", onRevealMove, true);
+            else toolbox.removeEventListener("mousemove", onRevealMove, true);
+            revealMoveAttached = wanted;
+        };
+
+        const isVisibleControl = node => {
+            if (!node || (node.hasAttribute("collapsed") && node.getAttribute("collapsed") !== "false")) {
+                return false;
+            }
+            const nodeStyle = window.getComputedStyle(node);
+            return nodeStyle.display !== "none" && nodeStyle.visibility !== "collapse";
+        };
+        const hasPersonalToolbarContent = toolbar => {
+            if (!isVisibleControl(toolbar)) {
+                return false;
+            }
+            const items = document.getElementById("PlacesToolbarItems");
+            if (items && toolbar.contains(items) && isVisibleControl(items) &&
+                (items.children?.length ?? 0) > 0) {
+                return true;
+            }
+            return [...(toolbar.children || [])].some(node =>
+                node.localName !== "toolbartabstop" &&
+                !spacerTags.has(node.localName) &&
+                !personalIgnoredIds.has(node.id) &&
+                isVisibleControl(node));
+        };
+        const setProperty = (node, name, value) => {
+            if (node.style.getPropertyValue(name) !== value) {
+                node.style.setProperty(name, value);
+            }
+        };
+        const releaseControl = node => {
+            node.removeAttribute(controlAttr);
+            node.style.removeProperty(columnProp);
+            node.style.removeProperty(rowProp);
+        };
+        const clearControls = () => {
+            for (const node of controls) releaseControl(node);
+            controls.clear();
+            document.documentElement.style.removeProperty(inputTopProp);
+            document.documentElement.style.removeProperty(headerHeightProp);
+            document.documentElement.style.removeProperty(sidebarWidthProp);
+            document.documentElement.style.removeProperty(menubarHeightProp);
+            document.documentElement.style.removeProperty(captionOffsetProp);
+            for (const node of captions) node.removeAttribute(captionAttr);
+            toolbox.removeAttribute(hasTopbarAttr);
+            toolbox.removeAttribute(emptyNavbarAttr);
+            toolbox.removeAttribute(compactReadyAttr);
+            cachedLayoutActive = false;
+            cachedRevealStripTop = 0;
+            cachedRevealStripHeight = DEFAULT_STRIP_HEIGHT;
+            forgetReveal();
+            syncRevealListener();
+        };
+        const refreshRevealCache = () => {
+            if (!toolbox.hasAttribute(compactReadyAttr)) return;
+            cachedLayoutActive = compactLayoutActive();
+            if (toolbox.hasAttribute(hasTopbarAttr)) cachedRevealStripHeight = revealStripHeight();
+            if (!cachedLayoutActive) forgetReveal();
+        };
+        const cancelScheduledSync = () => {
+            if (syncFrame === null) return;
+            window.cancelAnimationFrame?.(syncFrame);
+            syncFrame = null;
+        };
+        // Runs only while the compact runtime is attached; see syncCompactMode.
+        const syncControls = () => {
+            cancelScheduledSync();
+            const style = window.getComputedStyle(document.documentElement);
+            const step = Number.parseFloat(style.getPropertyValue("--floatingurlbar-compact-step"));
+            const inputHeight = Number.parseFloat(style.getPropertyValue("--floatingurlbar-compact-input-height"));
+            if (!(step > 0 && inputHeight > 0)) {
+                clearControls();
+                return;
+            }
+            revealGraceMs = parseGraceMs(style.getPropertyValue("--floatingurlbar-compact-reveal-grace"));
+            // The anchor and the strip exist only once their attributes are set,
+            // so anything not on the toolbox yet is read after the writes below.
+            const wasReady = toolbox.hasAttribute(compactReadyAttr);
+            const hadStrip = wasReady && toolbox.hasAttribute(hasTopbarAttr);
+            if (wasReady) cachedLayoutActive = compactLayoutActive();
+            if (hadStrip) cachedRevealStripHeight = revealStripHeight();
+            const ordered = [];
+            let afterField = false;
+            let hasUnrelocatedWidget = false;
+            for (const node of target.children) {
+                if (node === container) {
+                    afterField = true;
+                    continue;
                 }
-                for (const node of controls) {
-                    if (!next.has(node)) {
-                        releaseControl(node);
+                // Include all visible single-icon toolbar buttons (before or after
+                // the field); wide widgets such as zoom/edit controls stay on the
+                // revealed toolbar.
+                if (node.localName === "toolbarbutton" || node.id === "stop-reload-button" ||
+                    node.classList?.contains("unified-extensions-item")) {
+                    if (isVisibleControl(node)) {
+                        if (afterField && node.id === "unified-extensions-button") {
+                            ordered.unshift(node);
+                        } else {
+                            ordered.push(node);
+                        }
                     }
+                } else if (!spacerTags.has(node.localName) && isVisibleControl(node)) {
+                    hasUnrelocatedWidget = true;
                 }
-                for (const node of captions) {
-                    if (node === caption) node.setAttribute(captionAttr, "");
-                    else node.removeAttribute(captionAttr);
+            }
+            // The overflow button sits beside the target in #nav-bar and cannot be
+            // customized. While Firefox shows it, keep it after the regular buttons,
+            // before pinned extensions (or after a leading Extensions button).
+            const overflowButton = document.getElementById("nav-bar-overflow-button");
+            if (overflowButton && window.getComputedStyle(overflowButton).display !== "none") {
+                const lastRegular = ordered.findLastIndex(node => node.id !== "unified-extensions-button" &&
+                    !node.classList?.contains("unified-extensions-item"));
+                const at = lastRegular >= 0 ? lastRegular + 1
+                    : ordered[0]?.id === "unified-extensions-button" ? 1 : 0;
+                ordered.splice(at, 0, overflowButton);
+            }
+            const next = new Set(ordered);
+            // Batch all layout reads before mutating attributes or styles.
+            // Keep the native instance; narrow sidebars use the toolbar.
+            const sidebarWidth = sidebar.clientWidth;
+            const collapsedNavbarByUs = toolbox.hasAttribute(emptyNavbarAttr);
+            // Temporary F10/Alt menubars keep their own native window controls on the
+            // menubar's trailing edge so relocating them does not cover File/Edit.
+            const menubarAutohide = !!(menubar && menubar.hasAttribute("autohide") &&
+                menubar.getAttribute("autohide") !== "false");
+            const visibleCaption = document.documentElement.hasAttribute("customtitlebar")
+                ? captions.find(node => !(menubarAutohide && node.parentElement === menubar) &&
+                    node.querySelector(".titlebar-buttonbox") &&
+                    window.getComputedStyle(node).display !== "none" &&
+                    (node.parentElement.getBoundingClientRect().height > 0 ||
+                        (collapsedNavbarByUs && node.parentElement.id === "nav-bar" &&
+                            isVisibleControl(node.parentElement)))) ?? null
+                : null;
+            let caption = null;
+            let captionRect = null;
+            if (visibleCaption && (Services.appinfo.OS === "Linux" || Services.appinfo.OS === "WINNT")) {
+                caption = visibleCaption;
+                captionRect = caption.querySelector(".titlebar-buttonbox").getBoundingClientRect();
+                if (!(captionRect?.width > 0 && captionRect.width + 16 <= sidebarWidth)) {
+                    caption = null;
+                    captionRect = null;
                 }
-                if (hasTopbar) toolbox.setAttribute(hasTopbarAttr, "");
-                else toolbox.removeAttribute(hasTopbarAttr);
-                if (emptyNavbar) toolbox.setAttribute(emptyNavbarAttr, "");
-                else toolbox.removeAttribute(emptyNavbarAttr);
-                setProperty(document.documentElement, sidebarWidthProp, `${sidebarWidth}px`);
-                setProperty(document.documentElement, captionOffsetProp, `${captionOffset}px`);
-                setProperty(document.documentElement, menubarHeightProp, `${menubarHeight}px`);
-                let index = 1; // The permanent menu button occupies the first slot.
-                for (const node of next) {
-                    node.setAttribute(controlAttr, "");
-                    setProperty(node, columnProp, String(index % columns));
-                    setProperty(node, rowProp, String(Math.floor(index / columns)));
-                    index++;
+            }
+            const personalToolbar = document.getElementById("PersonalToolbar");
+            const hasExtraToolbar = hasPersonalToolbarContent(personalToolbar) ||
+                [...(toolbox.children || [])].some(node =>
+                    node.localName === "toolbar" &&
+                    node.id !== "toolbar-menubar" &&
+                    node.id !== "TabsToolbar" &&
+                    node.id !== "nav-bar" &&
+                    node !== personalToolbar &&
+                    isVisibleControl(node) &&
+                    (node.id !== "notifications-toolbar" || node.getBoundingClientRect().height > 0));
+            const hasNavbarContent = hasUnrelocatedWidget || (!!visibleCaption && !caption);
+            const hasTopbar = hasNavbarContent || hasExtraToolbar;
+            const emptyNavbar = hasTopbar && !hasNavbarContent;
+            const captionOffset = caption ? Math.max(step, Math.ceil(captionRect.height) + 4) : 0;
+            const menubarHeight = menubar && !menubarAutohide && isVisibleControl(menubar)
+                ? Math.ceil(menubar.getBoundingClientRect().height) : 0;
+            const columns = Math.max(1, Math.floor((sidebarWidth - 12) / step));
+
+            if (!urlbar.contains(placeholder)) urlbar.appendChild(placeholder);
+            if (!hasTopbar) {
+                releaseToolboxPress();
+            }
+            if (placeholder.textContent !== urlbarInput.placeholder) {
+                placeholder.textContent = urlbarInput.placeholder;
+            }
+            for (const node of controls) {
+                if (!next.has(node)) {
+                    releaseControl(node);
                 }
-                const inputTop = menubarHeight + 4 + captionOffset + Math.ceil(index / columns) * step;
-                setProperty(document.documentElement, inputTopProp, `${inputTop}px`);
-                setProperty(document.documentElement, headerHeightProp, `${inputTop + inputHeight + 8}px`);
-                controls = next;
-                toolbox.setAttribute(compactReadyAttr, "");
-            };
-            // Native window dragging makes Firefox report a spurious pointer
-            // leave, so pin the revealed toolbar from press until release.
-            const pressAttr = "floatingurlbar-compact-press";
-            const pressIgnore = `#urlbar, [${controlAttr}], #PanelUI-menu-button, [${captionAttr}], #toolbar-menubar`;
+            }
+            for (const node of captions) {
+                if (node === caption) node.setAttribute(captionAttr, "");
+                else node.removeAttribute(captionAttr);
+            }
+            if (hasTopbar) toolbox.setAttribute(hasTopbarAttr, "");
+            else toolbox.removeAttribute(hasTopbarAttr);
+            if (emptyNavbar) toolbox.setAttribute(emptyNavbarAttr, "");
+            else toolbox.removeAttribute(emptyNavbarAttr);
+            setProperty(document.documentElement, sidebarWidthProp, `${sidebarWidth}px`);
+            setProperty(document.documentElement, captionOffsetProp, `${captionOffset}px`);
+            setProperty(document.documentElement, menubarHeightProp, `${menubarHeight}px`);
+            let index = 1; // The permanent menu button occupies the first slot.
+            for (const node of next) {
+                node.setAttribute(controlAttr, "");
+                setProperty(node, columnProp, String(index % columns));
+                setProperty(node, rowProp, String(Math.floor(index / columns)));
+                index++;
+            }
+            const inputTop = menubarHeight + 4 + captionOffset + Math.ceil(index / columns) * step;
+            setProperty(document.documentElement, inputTopProp, `${inputTop}px`);
+            setProperty(document.documentElement, headerHeightProp, `${inputTop + inputHeight + 8}px`);
+            controls = next;
+            toolbox.setAttribute(compactReadyAttr, "");
+
+            cachedRevealStripTop = menubarHeight;
+            if (!wasReady) cachedLayoutActive = compactLayoutActive();
+            if (hasTopbar && !hadStrip) cachedRevealStripHeight = revealStripHeight();
+            if (!cachedLayoutActive || !hasTopbar) {
+                forgetReveal();
+            }
+            syncRevealListener();
+        };
+        // Observers can fire in bursts; one layout pass per frame is enough.
+        const scheduleSync = () => {
+            if (typeof window.requestAnimationFrame !== "function") {
+                syncControls();
+                return;
+            }
+            syncFrame ??= window.requestAnimationFrame(() => {
+                syncFrame = null;
+                syncControls();
+            });
+        };
+
+        // Native window dragging makes Firefox report a spurious pointer
+        // leave, so pin the revealed toolbar from press until release.
+        const onToolboxPress = event => {
+            stopDwell();
+            if (event.button !== 0 ||
+                !compactLayoutActive() ||
+                !toolbox.hasAttribute(hasTopbarAttr) ||
+                event.target?.closest?.(pressIgnore)) {
+                return;
+            }
+            toolbox.setAttribute(pressAttr, "");
+            toolbox.setAttribute(revealAttr, "");
+            if (detachPressListeners) return;
+
             // A missed mouseup (released outside the window) would strand the
             // hold, so also drop it on the first movement with no button down.
             const onPressMove = event => {
@@ -1189,145 +1376,72 @@
                     releaseToolboxPress();
                 }
             };
-            const releaseToolboxPress = () => {
-                toolbox.removeAttribute(pressAttr);
+            window.addEventListener("mouseup", releaseToolboxPress, true);
+            window.addEventListener("blur", onWindowBlur, true);
+            window.addEventListener("mousemove", onPressMove, true);
+            detachPressListeners = () => {
                 window.removeEventListener("mouseup", releaseToolboxPress, true);
                 window.removeEventListener("blur", onWindowBlur, true);
                 window.removeEventListener("mousemove", onPressMove, true);
             };
-            const onToolboxPress = event => {
-                stopDwell();
-                if (event.button !== 0 ||
-                    !compactLayoutActive() ||
-                    !toolbox.hasAttribute(hasTopbarAttr) ||
-                    event.target?.closest?.(pressIgnore)) {
-                    return;
-                }
-                toolbox.setAttribute(pressAttr, "");
-                toolbox.setAttribute(revealAttr, "");
-                window.addEventListener("mouseup", releaseToolboxPress, true);
-                window.addEventListener("blur", onWindowBlur, true);
-                window.addEventListener("mousemove", onPressMove, true);
-            };
-            toolbox.addEventListener("mousedown", onToolboxPress, true);
-            // A stationary pointer on the strip arms the reveal after a short
-            // dwell; brushing past cannot arm it, a press still opens at once.
-            const revealAttr = "floatingurlbar-compact-reveal";
-            const DWELL_MS = 200;
-            const DWELL_RADIUS = 10;
-            // Matches the CSS hide delay (transition: visibility 0s 300ms).
-            const REVEAL_GRACE_MS = 300;
-            let dwellTimer = 0;
-            let forgetTimer = 0;
-            let dwellX = null;
-            let dwellY = null;
-            const compactEnabled = isCompactPrefEnabled;
-            const compactHoverRevealEnabled = () =>
-                Services.prefs.getBoolPref(PREF_COMPACT_HOVER_REVEAL, true);
-            // The compact CSS anchors the sidebar only while its layout shows.
-            const compactLayoutActive = () =>
-                compactEnabled() &&
-                window.getComputedStyle(sidebar)?.anchorName === "--floatingurlbar-sidebar";
-            const onHeaderContextMenu = event => {
-                if (event.defaultPrevented || event.target !== sidebar || !compactLayoutActive()) {
-                    return;
-                }
-                const y = event.clientY - sidebar.getBoundingClientRect().top;
-                if (!(y >= 0 && y < Number.parseFloat(window.getComputedStyle(sidebar).paddingTop))) {
-                    return;
-                }
-                const menu = document.getElementById("toolbar-context-menu");
-                if (!menu) return;
-                menu.openPopupAtScreen(event.screenX, event.screenY, true, event);
-                event.preventDefault();
-                event.stopPropagation();
-            };
-            // Handle header gaps before Firefox's sidebar context menu claims them.
-            sidebar.addEventListener("contextmenu", onHeaderContextMenu, true);
-            // Read the trigger geometry instead of mirroring the CSS constants.
-            const revealStripTop = () => {
-                const top = Number.parseFloat(document.documentElement.style.getPropertyValue(menubarHeightProp));
-                return Number.isFinite(top) && top > 0 ? top : 0;
-            };
-            const revealStripHeight = () => {
-                const height = Number.parseFloat(window.getComputedStyle(toolbox, "::before")?.height);
-                return Number.isFinite(height) ? height : 3;
-            };
-            const stopDwell = () => {
-                clearTimeout(dwellTimer);
-                dwellTimer = 0;
-            };
-            const forgetReveal = () => {
-                stopDwell();
-                clearTimeout(forgetTimer);
+        };
+
+        // Handle header gaps before Firefox's sidebar context menu claims them.
+        const onHeaderContextMenu = event => {
+            if (event.defaultPrevented || event.target !== sidebar || !compactLayoutActive()) {
+                return;
+            }
+            const y = event.clientY - sidebar.getBoundingClientRect().top;
+            if (!(y >= 0 && y < Number.parseFloat(window.getComputedStyle(sidebar).paddingTop))) {
+                return;
+            }
+            const menu = document.getElementById("toolbar-context-menu");
+            if (!menu) return;
+            menu.openPopupAtScreen(event.screenX, event.screenY, true, event);
+            event.preventDefault();
+            event.stopPropagation();
+        };
+
+        const onRevealLeave = event => {
+            // Descendant leaves reach this listener too; only the toolbox
+            // itself leaving starts the hide grace.
+            if (event.target !== toolbox) {
+                return;
+            }
+            stopDwell();
+            dwellX = dwellY = null;
+            // Hold the attribute through the hide grace so a quick re-entry
+            // stays open instead of waiting for the dwell again.
+            clearTimeout(forgetTimer);
+            forgetTimer = setTimeout(() => {
                 forgetTimer = 0;
-                dwellX = dwellY = null;
                 toolbox.removeAttribute(revealAttr);
+            }, revealGraceMs);
+        };
+        const onRevealBlur = event => {
+            if (event.target === window) {
+                forgetReveal();
+            }
+        };
+
+        const attachCompactRuntime = () => {
+            if (detachCompactRuntime) return;
+            let active = true;
+            const undo = [];
+            const listenWhileCompact = (node, type, listener, capture = false) => {
+                node.addEventListener(type, listener, capture);
+                undo.push(() => node.removeEventListener(type, listener, capture));
             };
-            const onRevealMove = event => {
-                clearTimeout(forgetTimer);
-                forgetTimer = 0;
-                if (!compactLayoutActive() || !toolbox.hasAttribute(hasTopbarAttr)) {
-                    forgetReveal();
-                    return;
+
+            let widgetsObserver = new MutationObserver(records => {
+                if (!active) return;
+                if (records?.some(record => record.target === document.documentElement &&
+                    immediateRootAttrs.has(record.attributeName))) {
+                    syncControls();
+                } else {
+                    scheduleSync();
                 }
-                if (toolbox.hasAttribute(revealAttr)) {
-                    // The permanent header stays usable on its own; reaching it
-                    // drops the stale readiness instead of holding the reveal.
-                    if (event.target?.closest?.(pressIgnore)) {
-                        dwellX = dwellY = null;
-                        toolbox.removeAttribute(revealAttr);
-                    }
-                    return;
-                }
-                // A held button is a press or drag, not a hover; the header and
-                // anything outside the reveal strip never arm the wait.
-                const stripTop = revealStripTop();
-                if (!compactHoverRevealEnabled() || event.buttons || event.target?.closest?.(pressIgnore) ||
-                    !Number.isFinite(event.clientY) || event.clientY < stripTop ||
-                    event.clientY >= stripTop + revealStripHeight()) {
-                    stopDwell();
-                    dwellX = dwellY = null;
-                    return;
-                }
-                // Tolerate small hand tremor within DWELL_RADIUS while resetting on sweeps.
-                if (dwellTimer && dwellX !== null && dwellY !== null &&
-                    Math.hypot(event.clientX - dwellX, event.clientY - dwellY) <= DWELL_RADIUS) {
-                    return;
-                }
-                dwellX = event.clientX;
-                dwellY = event.clientY;
-                stopDwell();
-                dwellTimer = setTimeout(() => {
-                    dwellTimer = 0;
-                    if (compactLayoutActive() && compactHoverRevealEnabled() &&
-                        toolbox.hasAttribute(hasTopbarAttr)) {
-                        toolbox.setAttribute(revealAttr, "");
-                    }
-                }, DWELL_MS);
-            };
-            const onRevealLeave = event => {
-                // Descendant leaves reach this listener too; only the toolbox
-                // itself leaving starts the hide grace.
-                if (event.target !== toolbox) {
-                    return;
-                }
-                stopDwell();
-                dwellX = dwellY = null;
-                // Hold the attribute through the hide grace so a quick re-entry
-                // stays open instead of waiting for the dwell again.
-                clearTimeout(forgetTimer);
-                forgetTimer = setTimeout(() => {
-                    forgetTimer = 0;
-                    toolbox.removeAttribute(revealAttr);
-                }, REVEAL_GRACE_MS);
-            };
-            const onRevealBlur = event => {
-                if (event.target === window) {
-                    forgetReveal();
-                }
-            };
-            const widgetsObserver = new MutationObserver(syncControls);
+            });
             widgetsObserver.observe(target, {
                 childList: true, subtree: true, attributes: true,
                 attributeFilter: ["hidden", "collapsed", "placeholder"]
@@ -1336,14 +1450,28 @@
                 attributes: true, subtree: true,
                 attributeFilter: ["inactive", "autohide", "collapsed", "tabs-hidden", "overflowing", "nonemptyoverflow"]
             });
-            const personalToolbarNode = document.getElementById("PersonalToolbar");
-            if (personalToolbarNode) {
-                widgetsObserver.observe(personalToolbarNode, { childList: true, subtree: true });
+            const personalToolbar = document.getElementById("PersonalToolbar");
+            if (personalToolbar) {
+                widgetsObserver.observe(personalToolbar, { childList: true, subtree: true });
             }
             widgetsObserver.observe(document.documentElement, {
-                attributes: true, attributeFilter: ["customtitlebar", "sizemode", "customizing", "inDOMFullscreen"]
+                attributes: true, attributeFilter: ["customtitlebar", ...immediateRootAttrs]
             });
-            const sidebarObserver = new window.ResizeObserver(syncControls);
+            // The CSS anchors only an expanded sidebar with vertical tabs.
+            widgetsObserver.observe(sidebar, {
+                attributes: true, attributeFilter: ["sidebar-launcher-expanded"]
+            });
+            if (gBrowser.tabContainer) {
+                widgetsObserver.observe(gBrowser.tabContainer, {
+                    attributes: true, attributeFilter: ["orient"]
+                });
+            }
+
+            // Its guaranteed first delivery also rereads the layout after a preference
+            // change whose media query had not been re-evaluated during the notification.
+            let sidebarObserver = new window.ResizeObserver(() => {
+                if (active) scheduleSync();
+            });
             sidebarObserver.observe(sidebar);
             if (menubar) sidebarObserver.observe(menubar);
             const notificationsToolbar = document.getElementById("notifications-toolbar");
@@ -1352,50 +1480,84 @@
                 const box = node.querySelector(".titlebar-buttonbox");
                 if (box) sidebarObserver.observe(box);
             }
-            const onHoverRevealPref = () => {
-                if (!compactHoverRevealEnabled()) {
-                    if (toolbox.hasAttribute(pressAttr)) {
-                        stopDwell();
-                        dwellX = dwellY = null;
-                    } else {
-                        forgetReveal();
-                    }
-                }
-            };
-            syncControls();
-            Services.prefs.addObserver(PREF_ENABLED, syncControls);
-            Services.prefs.addObserver(PREF_COMPACT, syncControls);
-            Services.prefs.addObserver(PREF_COMPACT_HOVER_REVEAL, onHoverRevealPref);
-            Services.prefs.addObserver(PREF_SIDEBAR_VISIBILITY, syncControls);
-            toolbox.addEventListener("mousemove", onRevealMove, true);
-            toolbox.addEventListener("mouseleave", onRevealLeave, true);
-            window.addEventListener("blur", onRevealBlur, true);
-            window.addEventListener("unload", () => {
-                Services.prefs.removeObserver(PREF_ENABLED, syncControls);
-                Services.prefs.removeObserver(PREF_COMPACT, syncControls);
-                Services.prefs.removeObserver(PREF_COMPACT_HOVER_REVEAL, onHoverRevealPref);
-                Services.prefs.removeObserver(PREF_SIDEBAR_VISIBILITY, syncControls);
-                widgetsObserver.disconnect();
-                sidebarObserver.disconnect();
-                placeholder.remove();
-                sidebar.removeEventListener("contextmenu", onHeaderContextMenu, true);
-                clearControls();
-                toolbox.removeEventListener("mousedown", onToolboxPress, true);
-                toolbox.removeEventListener("mousemove", onRevealMove, true);
-                toolbox.removeEventListener("mouseleave", onRevealLeave, true);
-                window.removeEventListener("blur", onRevealBlur, true);
-                releaseToolboxPress();
-                forgetReveal();
-            }, { once: true });
-        }
 
-        window.addEventListener("unload", () => {
-            window.removeEventListener("keydown", onToolbarKey, true);
-            window.removeEventListener("keypress", onToolbarKey, true);
-            window.removeEventListener("keyup", onToolbarKey, true);
+            // A resolution query matches one scale only, so re-arm it on every change.
+            let unwatchScale = null;
+            const watchScale = () => {
+                unwatchScale?.();
+                unwatchScale = null;
+                const scale = window.devicePixelRatio;
+                const query = scale > 0 ? window.matchMedia?.(`(resolution: ${scale}dppx)`) : null;
+                if (typeof query?.addEventListener !== "function") return;
+                const onScaleChange = () => {
+                    if (!active) return;
+                    watchScale();
+                    syncControls();
+                };
+                query.addEventListener("change", onScaleChange);
+                unwatchScale = () => query.removeEventListener("change", onScaleChange);
+            };
+            watchScale();
+
+            listenWhileCompact(sidebar, "contextmenu", onHeaderContextMenu, true);
+            listenWhileCompact(toolbox, "mousedown", onToolboxPress, true);
+            listenWhileCompact(toolbox, "mouseleave", onRevealLeave, true);
+            listenWhileCompact(toolbox, "customizationstarting", syncControls);
+            listenWhileCompact(toolbox, "aftercustomization", syncControls);
+            listenWhileCompact(window, "blur", onRevealBlur, true);
+            listenWhileCompact(window, "resize", refreshRevealCache);
+            listenWhileCompact(window, "fullscreen", syncControls);
+
+            detachCompactRuntime = () => {
+                detachCompactRuntime = null;
+                active = false;
+                widgetsObserver.disconnect();
+                widgetsObserver = null;
+                sidebarObserver.disconnect();
+                sidebarObserver = null;
+                unwatchScale?.();
+                for (const step of undo) step();
+                cancelScheduledSync();
+            };
+        };
+        const disableCompactMode = () => {
+            // Stop observing first so the attribute cleanup cannot trigger a resync.
+            detachCompactRuntime?.();
+            releaseToolboxPress();
             toolbox.removeAttribute(nativeFocusAttr);
-        }, { once: true });
+            clearControls();
+            placeholder.remove();
+            urlbar.removeAttribute(SIDEBAR_EDIT_ATTR);
+        };
+        const syncCompactMode = () => {
+            if (isCompactPrefEnabled()) {
+                attachCompactRuntime();
+                syncControls();
+            } else {
+                disableCompactMode();
+            }
+        };
+        const onHoverRevealPref = () => {
+            if (compactHoverRevealEnabled()) {
+                refreshRevealCache();
+            } else if (toolbox.hasAttribute(pressAttr)) {
+                stopDwell();
+                dwellX = dwellY = null;
+            } else {
+                forgetReveal();
+            }
+            syncRevealListener();
+        };
+
+        syncCompactMode();
+        observePref(PREF_ENABLED, syncCompactMode);
+        observePref(PREF_COMPACT, syncCompactMode);
+        observePref(PREF_COMPACT_HOVER_REVEAL, onHoverRevealPref);
+        observePref(PREF_SIDEBAR_VISIBILITY, syncCompactMode);
+        onCleanup(disableCompactMode);
     }
+
+    initCompactMode();
 
     log("loaded");
 })();

@@ -43,6 +43,8 @@
             --floatingurlbar-compact-step: 36px;
             --floatingurlbar-compact-button-size: 32px;
             --floatingurlbar-compact-input-height: 32px;
+            /* Hide delay after leaving the revealed toolbar; the script reads it too. */
+            --floatingurlbar-compact-reveal-grace: 300ms;
         }
 
         /*
@@ -128,6 +130,12 @@
             --floatingurlbar-left: calc(
                 (100vw - var(--floatingurlbar-center-width)) / 2
             );
+
+            /* Enlarged centered input. */
+            > .urlbar-input-container {
+                height: var(--floatingurlbar-height) !important;
+                padding-inline: 15px !important;
+            }
         }
 
         /* Menus blur the input and close suggestions. Keep Firefox's focused
@@ -199,35 +207,20 @@
 
         /*
          * Keep the centered URL bar visible above the page.
+         * :where() keeps the toolbox-only rule at the parent's specificity.
          */
 
-        #navigator-toolbox:has(
+        :is(#nav-bar, #navigator-toolbox):has(
             #urlbar[floatingurlbar-active]:is([focused], [popover-open], [floatingurlbar-hold])
         ) {
-            --browser-area-z-index-toolbox: 5 !important;
-        }
+            &:where(#navigator-toolbox) {
+                --browser-area-z-index-toolbox: 5 !important;
+            }
 
-        #main-window #nav-bar:has(
-            #urlbar[floatingurlbar-active]:is([focused], [popover-open], [floatingurlbar-hold])
-        ),
-        #main-window #navigator-toolbox:has(
-            #urlbar[floatingurlbar-active]:is([focused], [popover-open], [floatingurlbar-hold])
-        ) {
-            transform: none !important;
-            transition: none !important;
-        }
-
-        /*
-         * Enlarged centered input.
-         */
-
-        #urlbar[floatingurlbar-active]:is(
-            [popover-open],
-            [focused],
-            [floatingurlbar-hold]
-        ) > .urlbar-input-container {
-            height: var(--floatingurlbar-height) !important;
-            padding-inline: 15px !important;
+            #main-window & {
+                transform: none !important;
+                transition: none !important;
+            }
         }
 
         /*
@@ -332,12 +325,7 @@
                     #nav-bar-customization-target > :is(#zoom-controls, #edit-controls) {
                         order: 1;
                     }
-                    &:has(#sidebar-container[sidebar-positionend]) {
-                        #nav-bar-customization-target > :is(#zoom-controls, #edit-controls) {
-                            order: -1;
-                        }
-                    }
-                    #navigator-toolbox[floatingurlbar-compact-ready] {
+                    #navigator-toolbox {
                         --floatingurlbar-toolbox-dragging: no-drag;
                         position: fixed !important;
                         top: 0 !important;
@@ -353,67 +341,118 @@
                         visibility: hidden;
                         transform: none !important;
                         opacity: 1 !important;
-                        transition: visibility 0s 300ms !important;
+                        transition: visibility 0s var(--floatingurlbar-compact-reveal-grace, 300ms) !important;
                         /* Hidden chrome must not reserve native drag regions over the page. */
                         -moz-window-dragging: var(--floatingurlbar-toolbox-dragging);
-                    }
-                    #navigator-toolbox[floatingurlbar-compact-ready] > .browser-titlebar {
-                        -moz-window-dragging: var(--floatingurlbar-toolbox-dragging) !important;
-                    }
-                    #navigator-toolbox[floatingurlbar-compact-ready][floatingurlbar-compact-has-topbar]::before {
-                        content: "";
-                        position: fixed;
-                        top: var(--floatingurlbar-compact-menubar-height, 0px);
-                        left: 0;
-                        right: 0;
-                        height: 4px;
-                        visibility: visible;
-                        pointer-events: auto;
-                    }
-                    /* A restored window has no screen-edge stop to help reach a narrow strip. */
-                    &[sizemode="normal"] #navigator-toolbox[floatingurlbar-compact-ready][floatingurlbar-compact-has-topbar]::before {
-                        height: 8px;
-                    }
-                    /* Show a subtle edge cue only while touching the trigger strip. */
-                    #navigator-toolbox[floatingurlbar-compact-ready][floatingurlbar-compact-has-topbar]:not(
-                        [floatingurlbar-compact-reveal], [floatingurlbar-compact-press]
-                    ):hover:not(:has(
-                        :is(#urlbar, [floatingurlbar-compact-control], #PanelUI-menu-button, [floatingurlbar-compact-caption], #toolbar-menubar):hover
-                    ))::before {
-                        background: linear-gradient(
-                            to right,
-                            transparent calc(50% - 36px),
-                            color-mix(in srgb, currentColor 45%, transparent) calc(50% - 32px),
-                            color-mix(in srgb, currentColor 45%, transparent) calc(50% + 32px),
-                            transparent calc(50% + 36px)
-                        );
-                        background-size: 100% 3px;
-                        background-repeat: no-repeat;
-                        background-position: top center;
-                    }
-                    /* The strip arms only after JS times a stationary hover, so
-                     * brushing the edge cannot arm it; a press still opens at once. */
-                    #navigator-toolbox[floatingurlbar-compact-ready][floatingurlbar-compact-has-topbar][floatingurlbar-compact-reveal]:hover:not(:has(
-                        :is(#urlbar, [floatingurlbar-compact-control], #PanelUI-menu-button, [floatingurlbar-compact-caption], #toolbar-menubar):hover
-                    )) {
-                        --floatingurlbar-toolbox-dragging: drag;
-                        visibility: visible;
-                        transition: none !important;
-                    }
-                    #navigator-toolbox[floatingurlbar-compact-ready][floatingurlbar-compact-has-topbar]:has(
-                        toolbarbutton[open="true"]:not(#urlbar *, [floatingurlbar-compact-control], [floatingurlbar-compact-control] *, #PanelUI-menu-button, #PanelUI-menu-button *),
-                        #search-container:focus-within
-                    ),
-                    #navigator-toolbox[floatingurlbar-compact-ready][floatingurlbar-compact-has-topbar][floatingurlbar-compact-press] {
-                        --floatingurlbar-toolbox-dragging: drag;
-                        visibility: visible;
-                        transition: none !important;
-                    }
-                    /* Expose only the menubar for F10/Alt and active menus, leaving #nav-bar hidden. */
-                    @media (-moz-platform: windows) or (-moz-platform: linux) {
-                        #navigator-toolbox[floatingurlbar-compact-ready][floatingurlbar-native-focus] #toolbar-menubar {
-                            visibility: visible;
+
+                        > .browser-titlebar {
+                            -moz-window-dragging: var(--floatingurlbar-toolbox-dragging) !important;
                         }
+                        &[floatingurlbar-compact-has-topbar] {
+                            &::before {
+                                content: "";
+                                position: fixed;
+                                top: var(--floatingurlbar-compact-menubar-height, 0px);
+                                left: 0;
+                                right: 0;
+                                height: 4px;
+                                visibility: visible;
+                                pointer-events: auto;
+                            }
+                            /* A restored window has no screen-edge stop to help reach a narrow strip.
+                             * [sizemode] is on :root, not on the toolbox. */
+                            :root[sizemode="normal"] &::before {
+                                height: 8px;
+                            }
+                            /* Hovering the permanent header must not count as hovering the strip. */
+                            &:hover:not(:has(
+                                :is(#urlbar, [floatingurlbar-compact-control], #PanelUI-menu-button, [floatingurlbar-compact-caption], #toolbar-menubar):hover
+                            )) {
+                                /* Show a subtle edge cue only while touching the trigger strip. */
+                                &:not([floatingurlbar-compact-reveal], [floatingurlbar-compact-press])::before {
+                                    background: linear-gradient(
+                                        to right,
+                                        transparent calc(50% - 36px),
+                                        color-mix(in srgb, currentColor 45%, transparent) calc(50% - 32px),
+                                        color-mix(in srgb, currentColor 45%, transparent) calc(50% + 32px),
+                                        transparent calc(50% + 36px)
+                                    );
+                                    background-size: 100% 3px;
+                                    background-repeat: no-repeat;
+                                    background-position: top center;
+                                }
+                                /* The strip arms only after JS times a stationary hover, so
+                                 * brushing the edge cannot arm it; a press still opens at once. */
+                                &[floatingurlbar-compact-reveal] {
+                                    --floatingurlbar-toolbox-dragging: drag;
+                                    visibility: visible;
+                                    transition: none !important;
+                                }
+                                /* The relocated input leaves the native URL-bar wrapper as an
+                                 * empty strip across the toolbar. Keep its window drag while
+                                 * the strip is hovered, and keep the moved field no-drag, so
+                                 * the hidden overlay never steals page drags. */
+                                &:not([floatingurlbar-compact-empty-navbar]) :is(#urlbar-container, #urlbar) {
+                                    -moz-window-dragging: var(--floatingurlbar-toolbox-dragging) !important;
+                                }
+                            }
+                            &:has(
+                                toolbarbutton[open="true"]:not(#urlbar *, [floatingurlbar-compact-control], [floatingurlbar-compact-control] *, #PanelUI-menu-button, #PanelUI-menu-button *),
+                                #search-container:focus-within
+                            ),
+                            &[floatingurlbar-compact-press] {
+                                --floatingurlbar-toolbox-dragging: drag;
+                                visibility: visible;
+                                transition: none !important;
+                            }
+                        }
+                        /* F10/Alt expose only the menubar, leaving #nav-bar hidden. */
+                        @media (-moz-platform: windows) or (-moz-platform: linux) {
+                            &[floatingurlbar-native-focus] #toolbar-menubar {
+                                visibility: visible;
+                            }
+                        }
+                        #urlbar {
+                            visibility: visible;
+                            /* Its toolbar-bound wrapper still spans the toolbar width.
+                             * Only the relocated input/view should receive pointer events. */
+                            pointer-events: none;
+                        }
+                        /* Collapse the empty #nav-bar row when only toolbars like Bookmarks Toolbar remain,
+                         * and keep Bookmarks Toolbar items clear of the sidebar header. */
+                        &[floatingurlbar-compact-empty-navbar] #nav-bar {
+                            min-height: 0 !important;
+                            height: 0 !important;
+                            padding-block: 0 !important;
+                            border-block: 0 !important;
+                            overflow: visible !important;
+
+                            :is(#nav-bar-customization-target, #urlbar-container) {
+                                min-height: 0 !important;
+                                height: 0 !important;
+                                padding-block: 0 !important;
+                                margin-block: 0 !important;
+                            }
+                        }
+                        #PersonalToolbar {
+                            padding-inline-start: calc(var(--floatingurlbar-compact-sidebar-width, 0px) + 8px) !important;
+
+                            #import-button {
+                                display: none !important;
+                            }
+                        }
+                    }
+                    &:has(#sidebar-container[sidebar-positionend]) {
+                        #nav-bar-customization-target > :is(#zoom-controls, #edit-controls) {
+                            order: -1;
+                        }
+                        #navigator-toolbox #PersonalToolbar {
+                            padding-inline-start: var(--space-small, 8px) !important;
+                            padding-inline-end: calc(var(--floatingurlbar-compact-sidebar-width, 0px) + 8px) !important;
+                        }
+                    }
+                    /* Active menus likewise expose only the menubar. */
+                    @media (-moz-platform: windows) or (-moz-platform: linux) {
                         #toolbar-menubar[autohide]:not([autohide="false"], [inactive="true"], [inactive=""], [collapsed="true"], [collapsed=""]),
                         #toolbar-menubar:not([autohide], [collapsed="true"], [collapsed=""]),
                         #toolbar-menubar[autohide="false"]:not([collapsed="true"], [collapsed=""]) {
@@ -429,51 +468,9 @@
                             visibility: hidden;
                         }
                     }
-                    #navigator-toolbox[floatingurlbar-compact-ready] #urlbar {
-                        visibility: visible;
-                        /* Its toolbar-bound wrapper still spans the toolbar width.
-                         * Only the relocated input/view should receive pointer events. */
-                        pointer-events: none;
-                    }
                     #urlbar > :is(.urlbar-input-container, .urlbarView),
                     #urlbar :is(panel, menupopup) {
                         pointer-events: auto;
-                    }
-                    /* Collapse the empty #nav-bar row when only toolbars like Bookmarks Toolbar remain,
-                     * and keep Bookmarks Toolbar items clear of the sidebar header. */
-                    #navigator-toolbox[floatingurlbar-compact-ready][floatingurlbar-compact-empty-navbar] #nav-bar {
-                        min-height: 0 !important;
-                        height: 0 !important;
-                        padding-block: 0 !important;
-                        border-block: 0 !important;
-                        overflow: visible !important;
-                    }
-                    #navigator-toolbox[floatingurlbar-compact-ready][floatingurlbar-compact-empty-navbar] #nav-bar :is(#nav-bar-customization-target, #urlbar-container) {
-                        min-height: 0 !important;
-                        height: 0 !important;
-                        padding-block: 0 !important;
-                        margin-block: 0 !important;
-                    }
-                    #navigator-toolbox[floatingurlbar-compact-ready] #PersonalToolbar {
-                        padding-inline-start: calc(var(--floatingurlbar-compact-sidebar-width, 0px) + 8px) !important;
-                    }
-                    #navigator-toolbox[floatingurlbar-compact-ready] #PersonalToolbar #import-button {
-                        display: none !important;
-                    }
-                    &:has(#sidebar-container[sidebar-positionend]) #navigator-toolbox[floatingurlbar-compact-ready] #PersonalToolbar {
-                        padding-inline-start: var(--space-small, 8px) !important;
-                        padding-inline-end: calc(var(--floatingurlbar-compact-sidebar-width, 0px) + 8px) !important;
-                    }
-                    /* The relocated input leaves the native URL-bar wrapper as an
-                     * empty strip across the toolbar. Keep its window drag while
-                     * the strip is hovered, and keep the moved field no-drag, so
-                     * the hidden overlay never steals page drags. Reuse the reveal
-                     * exclusion: hovering the permanent header must not expose the
-                     * hidden strip's drag region. */
-                    #navigator-toolbox[floatingurlbar-compact-ready][floatingurlbar-compact-has-topbar]:not([floatingurlbar-compact-empty-navbar]):hover:not(:has(
-                        :is(#urlbar, [floatingurlbar-compact-control], #PanelUI-menu-button, [floatingurlbar-compact-caption], #toolbar-menubar):hover
-                    )) :is(#urlbar-container, #urlbar) {
-                        -moz-window-dragging: var(--floatingurlbar-toolbox-dragging) !important;
                     }
                     #urlbar > :is(.urlbar-input-container, .urlbarView, #urlbar-background, .urlbar-background) {
                         -moz-window-dragging: no-drag !important;
@@ -507,31 +504,37 @@
                         position-visibility: always !important;
                     }
                     /* Until a floating shortcut's native focus arrives, keep sidebar geometry.
-                     * Dropping it on [active] alone flashes the toolbar field. */
+                     * Dropping it on [active] alone flashes the toolbar field. The rules after
+                     * this block override it, some at equal specificity; keep them below it. */
                     #urlbar:not([floatingurlbar-active]:is([focused], [popover-open], [floatingurlbar-hold])) {
                         --floatingurlbar-height: var(--floatingurlbar-compact-input-height);
                         --floatingurlbar-width: calc(anchor-size(width) - 16px);
                         --floatingurlbar-left: calc(anchor(left) + 8px);
+
+                        > :is(.urlbar-input-container, .urlbar-background, #urlbar-background) {
+                            position-anchor: --floatingurlbar-sidebar !important;
+                            top: calc(anchor(top) + var(--floatingurlbar-compact-input-top, 40px)) !important;
+                        }
+                        /* Engine selection stays in the centered bar. Keep long engine
+                         * names out of both the idle and expanded sidebar field. */
+                        .searchmode-switcher {
+                            display: none !important;
+                        }
+                        /* Keep the sidebar text's left edge steady, including on hover.
+                         * Leave notification anchors native; centered editing restores
+                         * the site-information and permission controls. */
+                        :is(
+                            #trust-icon-container, #tracking-protection-icon-container,
+                            #identity-icon-box, #identity-permission-box
+                        ) {
+                            display: none !important;
+                        }
                     }
                     /* Automatic focus keeps the idle width. Deliberate field clicks
                      * and open suggestions expand it beside the sidebar. */
                     #urlbar:not([floatingurlbar-active]):is([floatingurlbar-sidebar-editing]:is([focused], [floatingurlbar-controls-open]), [popover-open]) {
                         --floatingurlbar-width: min(575px, calc(100vw - 16px));
                         --floatingurlbar-left: max(8px, min(calc(anchor(left) + 8px), calc(100vw - 583px)));
-                    }
-                    /* Engine selection stays in the centered bar. Keep long engine
-                     * names out of both the idle and expanded sidebar field. */
-                    #urlbar:not([floatingurlbar-active]:is([focused], [popover-open], [floatingurlbar-hold])) .searchmode-switcher {
-                        display: none !important;
-                    }
-                    /* Keep the sidebar text's left edge steady, including on hover.
-                     * Leave notification anchors native; centered editing restores
-                     * the site-information and permission controls. */
-                    #urlbar:not([floatingurlbar-active]:is([focused], [popover-open], [floatingurlbar-hold])) :is(
-                        #trust-icon-container, #tracking-protection-icon-container,
-                        #identity-icon-box, #identity-permission-box
-                    ) {
-                        display: none !important;
                     }
                     /* Reclaim right-side address space while idle. Popup
                      * tracking keeps controls and their anchors steady after blur. */
@@ -543,10 +546,6 @@
                         ):not([attention], [notification], [badge], [open]):not(:has([attention], [notification], [badge], [open])) {
                             display: none !important;
                         }
-                    }
-                    #urlbar:not([floatingurlbar-active]:is([focused], [popover-open], [floatingurlbar-hold])) > :is(.urlbar-input-container, .urlbar-background, #urlbar-background) {
-                        position-anchor: --floatingurlbar-sidebar !important;
-                        top: calc(anchor(top) + var(--floatingurlbar-compact-input-top, 40px)) !important;
                     }
                     #urlbar:not([floatingurlbar-active])[popover-open] > :is(.urlbar-background, #urlbar-background) {
                         top: calc(anchor(top) + var(--floatingurlbar-compact-input-top, 40px) - var(--urlbar-background-overhang-open, 8px)) !important;

@@ -149,9 +149,13 @@ test("floating-state selector agrees with the stylesheet and the mock", () => {
     assert.match(css, /> \.urlbar-input-container \{\s*height: var\(--floatingurlbar-height\) !important;/);
     // F10/Alt menubar activation must expose only #toolbar-menubar, not the whole #navigator-toolbox,
     // and hide relocated sidebar captions so they cannot overlap File/Edit or peek below the menubar.
-    assert.doesNotMatch(css, /#navigator-toolbox\[floatingurlbar-compact-ready\]:has\(\s*#toolbar-menubar/);
-    assert.match(css, /#navigator-toolbox\[floatingurlbar-compact-ready\]\[floatingurlbar-native-focus\] #toolbar-menubar/);
+    assert.doesNotMatch(css, /(?:#navigator-toolbox|&)(?:\[[^\]]*\])*:has\(\s*#toolbar-menubar/);
+    assert.match(css, /#navigator-toolbox \{[^]*?&\[floatingurlbar-native-focus\] #toolbar-menubar \{\s*visibility: visible;/);
     assert.match(css, /#toolbar-menubar\[autohide\][^{]*~ :is\(#TabsToolbar, #nav-bar\) > \[floatingurlbar-compact-caption\] \{\s*visibility: hidden;/);
+    // The CSS hide delay and the script's re-entry grace share one property and one default.
+    const grace = css.match(/--floatingurlbar-compact-reveal-grace: (\d+)ms;/)?.[1];
+    assert.equal(grace, source.match(/const DEFAULT_REVEAL_GRACE_MS = (\d+);/)[1]);
+    assert.ok(css.includes(`transition: visibility 0s var(--floatingurlbar-compact-reveal-grace, ${grace}ms) !important;`));
     const s = setup();
     for (const active of [false, true]) {
         for (const state of [null, "focused", "popover-open", "floatingurlbar-hold"]) {
@@ -166,7 +170,8 @@ test("floating-state selector agrees with the stylesheet and the mock", () => {
 function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missingCommitAPI = false,
     fallbackResult = Promise.resolve({}), configureUrlbar, prefs = {}, anchorSupport = true, compactControls = false,
     bookmarksToolbar = false, separateSearchBar = null, revealStripHeight = "3px", nativeCaptions = false,
-    missingCaptionBox = false, compactStep = "36px", compactInputHeight = "32px", platform = "Linux" } = {}) {
+    missingCaptionBox = false, compactStep = "36px", compactInputHeight = "32px", platform = "Linux",
+    revealGrace = "", raf = false, devicePixelRatio } = {}) {
     class Element {
         constructor(id) {
             this.id = id;
@@ -253,6 +258,22 @@ function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missin
     window.CSS = { supports: () => anchorSupport };
     const resizeCallbacks = [];
     const styleReads = [];
+    // Without raf the script has no requestAnimationFrame and syncs immediately.
+    const frames = new Map();
+    let frameId = 0;
+    if (raf) {
+        window.requestAnimationFrame = fn => { frames.set(++frameId, fn); return frameId; };
+        window.cancelAnimationFrame = id => frames.delete(id);
+    }
+    const scaleQueries = [];
+    if (devicePixelRatio) {
+        window.devicePixelRatio = devicePixelRatio;
+        window.matchMedia = media => {
+            const query = new Element(media);
+            scaleQueries.push(query);
+            return query;
+        };
+    }
     const captions = [];
     elements.get("navigator-toolbox").querySelectorAll = () => captions;
     if (compactControls) {
@@ -311,7 +332,8 @@ function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missin
                 anchorName: node.style.getPropertyValue("anchor-name") || "none",
                 getPropertyValue: name => ({
                     "--floatingurlbar-compact-step": compactStep,
-                    "--floatingurlbar-compact-input-height": compactInputHeight
+                    "--floatingurlbar-compact-input-height": compactInputHeight,
+                    "--floatingurlbar-compact-reveal-grace": revealGrace
                 })[name] || ""
             };
         };
@@ -323,10 +345,11 @@ function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missin
     }
     window.toolbar = { visible: true };
     window.openLocation = () => input.focus();
-    const observers = [];
+    const observers = new Set();
+    const notifyObservers = () => { for (const observer of [...observers]) observer.callback(); };
     const setView = open => {
         open ? bar.setAttribute("open") : bar.removeAttribute("open");
-        for (const callback of observers) callback();
+        notifyObservers();
     };
     const page = {
         browserId: 1,
@@ -486,9 +509,9 @@ function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missin
             removeObserver: (name, callback) => preferenceObservers.get(name)?.delete(callback)
         }, appinfo: { OS: platform } },
         MutationObserver: class {
-            constructor(callback) { observers.push(callback); }
-            observe() {}
-            disconnect() {}
+            constructor(callback) { this.callback = callback; this.targets = []; }
+            observe(node, options) { this.targets.push({ node, options }); observers.add(this); }
+            disconnect() { this.targets = []; observers.delete(this); }
         },
         setTimeout: (fn, ms) => {
             const id = ++timerId;
@@ -513,7 +536,32 @@ function setup({ pageURL, zeroPrefix = false, legacy = false, loadResult, missin
         preferenceObservers,
         toolbarOrder(ids) {
             elements.get("nav-bar-customization-target").children = ids.map(id => elements.get(id));
-            for (const callback of observers) callback();
+            notifyObservers();
+        },
+        observers, resizeCallbacks, frames, scaleQueries,
+        flushFrames() {
+            const due = [...frames.values()];
+            frames.clear();
+            for (const fn of due) fn();
+        },
+        // Change attributes ([node, name, value], null removes) and deliver them as one
+        // batch, only to observers whose target, subtree and attributeFilter cover them.
+        mutate(...changes) {
+            for (const [node, name, value] of changes) {
+                value === null ? node.removeAttribute(name) : node.setAttribute(name, value);
+            }
+            for (const observer of [...observers]) {
+                const records = changes.filter(([node, name]) => observer.targets.some(({ node: target, options }) =>
+                    options.attributes && (!options.attributeFilter || options.attributeFilter.includes(name)) &&
+                    (target === node || (options.subtree && target.contains(node)))))
+                    .map(([target, attributeName]) => ({ type: "attributes", target, attributeName }));
+                if (records.length) observer.callback(records);
+            }
+        },
+        setStripHeight(height) { revealStripHeight = height; },
+        setScale(scale) {
+            window.devicePixelRatio = scale;
+            for (const query of [...scaleQueries]) query.emit("change");
         },
         resizeSidebar(width) {
             elements.get("sidebar-container").clientWidth = width;
@@ -2007,6 +2055,7 @@ test("compact toolbar presses ignore other buttons, the header, inactive layouts
     assert.equal(s.toolbox.hasAttribute(attr), false);
     assert.equal((s.window.listeners.get("mouseup") || []).length, 0);
     s.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    s.window.emit("resize");
     s.toolbox.emit("mousedown", { target: middle, button: 2 });
     assert.equal(s.toolbox.hasAttribute(attr), false);
     s.toolbox.emit("mousedown", { target: { closest: () => s.bar }, button: 0 });
@@ -2029,6 +2078,7 @@ test("compact strip reveals only after a stationary 200ms hover", () => {
     const attr = "floatingurlbar-compact-reveal";
     const s = setup({ compactControls: true, bookmarksToolbar: true, prefs: { "uc.floatingurlbar.compact": true } });
     s.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    s.window.emit("resize");
     s.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
     s.advance(199);
     assert.equal(s.toolbox.hasAttribute(attr), false);
@@ -2038,6 +2088,7 @@ test("compact strip reveals only after a stationary 200ms hover", () => {
     // Small hand tremor (<= 10px) keeps the dwell running; sweeping (> 10px) restarts it.
     const tremor = setup({ compactControls: true, bookmarksToolbar: true, prefs: { "uc.floatingurlbar.compact": true } });
     tremor.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    tremor.window.emit("resize");
     tremor.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
     tremor.advance(150);
     tremor.toolbox.emit("mousemove", { clientX: 11, clientY: 1 });
@@ -2046,6 +2097,7 @@ test("compact strip reveals only after a stationary 200ms hover", () => {
 
     const moved = setup({ compactControls: true, bookmarksToolbar: true, prefs: { "uc.floatingurlbar.compact": true } });
     moved.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    moved.window.emit("resize");
     moved.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
     moved.advance(150);
     moved.toolbox.emit("mousemove", { clientX: 20, clientY: 1 });
@@ -2057,6 +2109,7 @@ test("compact strip reveals only after a stationary 200ms hover", () => {
     // Repeated identical coordinates are not movement.
     const still = setup({ compactControls: true, bookmarksToolbar: true, prefs: { "uc.floatingurlbar.compact": true } });
     still.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    still.window.emit("resize");
     still.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
     still.advance(150);
     still.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
@@ -2065,9 +2118,11 @@ test("compact strip reveals only after a stationary 200ms hover", () => {
 
     // Disabling a revealed layout clears readiness even at the same coordinates.
     still.widget("sidebar-container").style.removeProperty("anchor-name");
+    still.window.emit("resize");
     still.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
     assert.equal(still.toolbox.hasAttribute(attr), false);
     still.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    still.window.emit("resize");
     still.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
     still.advance(199);
     assert.equal(still.toolbox.hasAttribute(attr), false);
@@ -2239,6 +2294,7 @@ test("compact hover uses the CSS strip height in restored and scaled layouts", (
             prefs: { "uc.floatingurlbar.compact": true } });
         const attr = "floatingurlbar-compact-reveal";
         s.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+        s.window.emit("resize");
         // Both values are CSS pixels; monitor scaling must not be applied again.
         s.toolbox.emit("mousemove", { clientX: 500, clientY: height - 0.5 });
         s.advance(199);
@@ -2269,6 +2325,7 @@ test("compact layout changes clear reveal and pending dwell without pointer move
     const s = setup({ compactControls: true, bookmarksToolbar: true, prefs: { "uc.floatingurlbar.compact": true } });
     const sidebar = s.widget("sidebar-container");
     sidebar.style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    s.window.emit("resize");
     s.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
     s.advance(200);
     assert.equal(s.toolbox.hasAttribute(attr), true);
@@ -2305,6 +2362,7 @@ test("compact strip reveals wait for leaving, pressing, the header and a disable
     const attr = "floatingurlbar-compact-reveal";
     const s = setup({ compactControls: true, bookmarksToolbar: true, prefs: { "uc.floatingurlbar.compact": true } });
     s.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    s.window.emit("resize");
     s.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
     s.toolbox.emit("mouseleave", {});
     s.advance(1000);
@@ -2344,6 +2402,7 @@ test("compact strip reveals wait for leaving, pressing, the header and a disable
     // hover waits out the dwell again instead of reopening at once.
     const stale = setup({ compactControls: true, bookmarksToolbar: true, prefs: { "uc.floatingurlbar.compact": true } });
     stale.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    stale.window.emit("resize");
     stale.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
     stale.advance(200);
     assert.equal(stale.toolbox.hasAttribute(attr), true);
@@ -2360,6 +2419,7 @@ test("compact strip stays open through the hide grace and cleans up on blur and 
     const attr = "floatingurlbar-compact-reveal";
     const s = setup({ compactControls: true, bookmarksToolbar: true, prefs: { "uc.floatingurlbar.compact": true } });
     s.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    s.window.emit("resize");
     s.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
     s.advance(200);
     assert.equal(s.toolbox.hasAttribute(attr), true);
@@ -3022,4 +3082,241 @@ test("compact top-bar reveal suppresses empty toolbars and activates only when c
     s.window.emit("unload");
     assert.equal(s.toolbox.hasAttribute(emptyNavbar), false);
     assert.equal(s.root.style.getPropertyValue("--floatingurlbar-compact-sidebar-width"), "");
+});
+
+const COMPACT = "uc.floatingurlbar.compact";
+const HOVER_REVEAL = "uc.floatingurlbar.compact.hover-reveal";
+const REVEAL_ATTR = "floatingurlbar-compact-reveal";
+
+// A compact layout as Firefox shows it: sidebar anchored, optionally with top-bar content.
+function compactSetup({ prefs = {}, bookmarksToolbar = true, ...options } = {}) {
+    const s = setup({ compactControls: true, bookmarksToolbar, prefs: { [COMPACT]: true, ...prefs }, ...options });
+    s.widget("sidebar-container").style.setProperty("anchor-name", "--floatingurlbar-sidebar");
+    s.window.emit("resize");
+    return s;
+}
+
+// syncControls() reads the root style exactly once per run, and nothing else does.
+const layoutSyncs = s => s.styleReads.filter(node => node === s.root).length;
+
+test("compact observers and pointer listeners exist only while a layout can use them", () => {
+    // Catches: leaked or duplicated observers after toggles, and idle work on every
+    // mouse move for users who never enabled compact mode or hover reveal.
+    const count = (node, type) => (node.listeners.get(type) || []).length;
+    const runtime = s => ({
+        mutation: [...s.observers].filter(({ targets }) => targets.some(({ node }) => node === s.toolbox)).length,
+        resize: s.resizeCallbacks.length,
+        scale: s.scaleQueries.reduce((sum, query) => sum + count(query, "change"), 0),
+        layout: [[s.window, "resize"], [s.window, "fullscreen"], [s.window, "blur"], [s.toolbox, "mousedown"],
+            [s.toolbox, "mouseleave"], [s.toolbox, "customizationstarting"], [s.toolbox, "aftercustomization"],
+            [s.widget("sidebar-container"), "contextmenu"]].map(([node, type]) => count(node, type)).join(""),
+        move: count(s.toolbox, "mousemove")
+    });
+    const off = { mutation: 0, resize: 0, scale: 0, layout: "00000000", move: 0 };
+    const idle = { mutation: 1, resize: 1, scale: 1, layout: "11111111", move: 0 };
+    const hover = { ...idle, move: 1 };
+    const check = (s, expected, state) => {
+        assert.deepEqual(runtime(s), expected, state);
+        // Hover styling is CSS-only; a mouseover listener would run on every element crossed.
+        for (const node of [s.toolbox, s.window, s.root]) assert.equal(count(node, "mouseover"), 0, state);
+    };
+    const scale = { devicePixelRatio: 1 };
+
+    for (const [state, prefs, expected] of [
+        ["disabled", { "uc.floatingurlbar.enabled": false }, off],
+        ["default", { [COMPACT]: false }, off],
+        ["expand-on-hover", { "sidebar.visibility": "expand-on-hover" }, off],
+        ["hover-reveal off", { [HOVER_REVEAL]: false }, idle],
+        ["compact", {}, hover]
+    ]) {
+        const s = compactSetup({ ...scale, prefs });
+        check(s, expected, `starts ${state}`);
+        assert.equal(s.observers.size, expected.mutation + 1, "the results-view observer is independent of compact mode");
+        s.window.emit("unload");
+        check(s, off, `unloads ${state}`);
+        assert.equal(s.observers.size, 0, `unloads ${state}`);
+    }
+
+    // Live changes reach the same states, without stacking listeners on re-entry.
+    const s = compactSetup(scale);
+    for (const [name, offValue, onValue, expected] of [
+        ["uc.floatingurlbar.enabled", false, true, off],
+        [COMPACT, false, true, off],
+        ["sidebar.visibility", "expand-on-hover", "always-show", off],
+        [HOVER_REVEAL, false, true, idle]
+    ]) {
+        s.setPref(name, offValue);
+        check(s, expected, `${name} off`);
+        s.setPref(name, onValue);
+        check(s, hover, `${name} back on`);
+    }
+    s.setPref("sidebar.visibility", "hide-sidebar");
+    check(s, hover, "a change between two compact-compatible values");
+
+    // An empty top toolbar has nothing to reveal, so moves are watched only while it has content.
+    const empty = compactSetup({ ...scale, bookmarksToolbar: false });
+    check(empty, idle, "empty top toolbar");
+    empty.widget("notifications-toolbar").rect.height = 36;
+    empty.resizeSidebar(180);
+    check(empty, hover, "top toolbar gained content");
+    empty.widget("notifications-toolbar").rect.height = 0;
+    empty.resizeSidebar(180);
+    check(empty, idle, "top toolbar emptied again");
+});
+
+test("a burst of observer callbacks shares one layout pass per frame", () => {
+    // Catches: a layout pass per mutation (jank while customizing or resizing), or a
+    // frame handle that is never cleared and so blocks every later update.
+    const s = compactSetup({ raf: true });
+    assert.equal(s.toolbox.hasAttribute("floatingurlbar-compact-ready"), true, "startup does not wait for a frame");
+    assert.equal(s.frames.size, 0);
+    for (const width of [120, 250]) {
+        s.styleReads.length = 0;
+        s.mutate([s.widget("PersonalToolbar"), "collapsed", "false"]);
+        s.mutate([s.toolbox, "tabs-hidden", ""]);
+        s.mutate([s.root, "customtitlebar", ""]);
+        s.resizeSidebar(width - 1);
+        s.resizeSidebar(width);
+        assert.equal(s.frames.size, 1);
+        assert.equal(layoutSyncs(s), 0);
+        s.flushFrames();
+        assert.equal(layoutSyncs(s), 1);
+        assert.equal(s.root.style.getPropertyValue("--floatingurlbar-compact-sidebar-width"), `${width}px`);
+        assert.equal(s.frames.size, 0);
+    }
+});
+
+test("leaving compact mode or closing the window cancels a queued layout pass", () => {
+    // Catches: a stale frame reapplying compact attributes to a native or closing window.
+    for (const leave of [s => s.setPref(COMPACT, false), s => s.setPref("uc.floatingurlbar.enabled", false),
+        s => s.setPref("sidebar.visibility", "expand-on-hover"), s => s.window.emit("unload")]) {
+        const s = compactSetup({ raf: true });
+        s.resizeSidebar(250);
+        assert.equal(s.frames.size, 1);
+        leave(s);
+        assert.equal(s.frames.size, 0);
+        s.flushFrames();
+        assert.equal(s.toolbox.hasAttribute("floatingurlbar-compact-ready"), false);
+        assert.equal(s.root.style.getPropertyValue("--floatingurlbar-compact-header-height"), "");
+    }
+});
+
+test("layout swaps that would flash sync at once and absorb a queued frame", () => {
+    // Catches: routing these through scheduleSync(), which paints one frame of the old layout.
+    const ready = s => s.toolbox.hasAttribute("floatingurlbar-compact-ready");
+    for (const [name, act] of [
+        ["fullscreen event", s => s.window.emit("fullscreen")],
+        ["sizemode", s => s.mutate([s.root, "sizemode", "fullscreen"])],
+        ["inDOMFullscreen", s => s.mutate([s.root, "inDOMFullscreen", "true"])],
+        ["customizationstarting", s => s.toolbox.emit("customizationstarting")],
+        ["aftercustomization", s => s.toolbox.emit("aftercustomization")],
+        ["customizing", s => s.mutate([s.root, "customizing", "true"])],
+        ["mixed batch", s => s.mutate([s.toolbox, "tabs-hidden", ""], [s.root, "sizemode", "normal"])]
+    ]) {
+        const s = compactSetup({ raf: true });
+        s.resizeSidebar(250);
+        assert.equal(s.frames.size, 1, name);
+        s.styleReads.length = 0;
+        act(s);
+        assert.equal(layoutSyncs(s), 1, name);
+        assert.equal(s.root.style.getPropertyValue("--floatingurlbar-compact-sidebar-width"), "250px", name);
+        assert.equal(s.frames.size, 0, `${name} leaves no second pass queued`);
+    }
+
+    // Turning a preference back on applies the layout before the next paint.
+    for (const [pref, offValue, onValue] of [["uc.floatingurlbar.enabled", false, true], [COMPACT, false, true],
+        ["sidebar.visibility", "expand-on-hover", "always-show"]]) {
+        const s = compactSetup({ raf: true });
+        s.setPref(pref, offValue);
+        assert.equal(ready(s), false, pref);
+        s.setPref(pref, onValue);
+        assert.equal(ready(s), true, pref);
+        assert.equal(s.frames.size, 0, pref);
+    }
+
+    // F10/Alt need the menubar visible before Firefox's own key handler, whatever is queued.
+    for (const key of ["F10", "Alt"]) {
+        const s = compactSetup({ raf: true });
+        s.resizeSidebar(250);
+        let visible = false;
+        s.key(key, {}, () => { visible = s.toolbox.hasAttribute("floatingurlbar-native-focus"); });
+        assert.equal(visible, true, key);
+        assert.equal(s.frames.size, 1, `${key} neither defers its reveal nor drops the queued pass`);
+    }
+});
+
+test("pointer moves and the hover dwell never read computed styles", () => {
+    // Catches: a style read in onRevealMove or its timer, which forces a style flush per mouse move.
+    const s = compactSetup();
+    const move = (clientX, clientY, extra = {}) => s.toolbox.emit("mousemove", { clientX, clientY, ...extra });
+    const revealed = () => s.toolbox.hasAttribute(REVEAL_ATTR);
+    s.styleReads.length = 0;
+    move(5, 50);                // outside the strip
+    move(5, 1); s.advance(150);
+    move(9, 1);                 // tremor keeps the dwell
+    move(60, 1); s.advance(150); // a sweep restarts it
+    assert.equal(revealed(), false);
+    s.advance(50);
+    assert.equal(revealed(), true);
+    move(60, 20);               // over the revealed toolbar
+    assert.equal(revealed(), true);
+    move(60, 1, { target: { closest: () => s.bar } }); // over the permanent header
+    assert.equal(revealed(), false);
+    assert.equal(s.styleReads.length, 0);
+});
+
+test("cached strip geometry follows window state, resizes and display scale", () => {
+    // Catches: a cache that outlives the 4px/8px strip switch, the sidebar anchor or a monitor change.
+    const armsAt6 = s => {
+        s.window.emit("blur", { target: s.window });
+        s.toolbox.emit("mousemove", { clientX: 5, clientY: 6 });
+        s.advance(200);
+        return s.toolbox.hasAttribute(REVEAL_ATTR);
+    };
+    for (const [name, invalidate] of [
+        ["sizemode", s => s.mutate([s.root, "sizemode", "normal"])],
+        ["resize", s => s.window.emit("resize")],
+        ["scale", s => s.setScale(2)]
+    ]) {
+        const s = compactSetup({ raf: true, devicePixelRatio: 1, revealStripHeight: "4px" });
+        assert.equal(armsAt6(s), false, name);
+        s.setStripHeight("8px");
+        assert.equal(armsAt6(s), false, `${name}: the cache is not reread by pointer moves`);
+        invalidate(s);
+        assert.equal(s.frames.size, 0, `${name} refreshes the cache without waiting for a frame`);
+        assert.equal(armsAt6(s), true, name);
+    }
+
+    // Losing the anchor on resize drops a pending dwell instead of revealing a native toolbar.
+    const anchor = compactSetup();
+    anchor.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
+    anchor.widget("sidebar-container").style.removeProperty("anchor-name");
+    anchor.window.emit("resize");
+    anchor.advance(200);
+    assert.equal(anchor.toolbox.hasAttribute(REVEAL_ATTR), false);
+
+    // A resolution query matches one scale only, so each change must swap the watcher.
+    const watched = s => s.scaleQueries.filter(query => query.listeners.get("change")?.length).map(query => query.id);
+    for (const stop of [s => s.setPref(COMPACT, false), s => s.window.emit("unload")]) {
+        const s = compactSetup({ raf: true, devicePixelRatio: 1 });
+        assert.deepEqual(watched(s), ["(resolution: 1dppx)"]);
+        s.setScale(2);
+        assert.deepEqual(watched(s), ["(resolution: 2dppx)"]);
+        stop(s);
+        assert.deepEqual(watched(s), [], "the re-armed watcher is the one removed");
+    }
+});
+
+test("the hide grace follows the shared CSS property and falls back on malformed values", () => {
+    // Catches: JS forgetting the reveal earlier or later than the CSS hides the toolbar.
+    for (const [revealGrace, ms] of [["500ms", 500], [" 0.2s", 200], ["10px 20ms", 300]]) {
+        const s = compactSetup({ revealGrace });
+        s.toolbox.emit("mousemove", { clientX: 5, clientY: 1 });
+        s.advance(200);
+        s.toolbox.emit("mouseleave");
+        s.advance(ms - 1);
+        assert.equal(s.toolbox.hasAttribute(REVEAL_ATTR), true, revealGrace);
+        s.advance(1);
+        assert.equal(s.toolbox.hasAttribute(REVEAL_ATTR), false, revealGrace);
+    }
 });
